@@ -36,6 +36,13 @@ class SolicitacaoCompra(db.Model):
     aprovador_id = db.Column(db.Integer, nullable=True)
     data_decisao = db.Column(db.DateTime, nullable=True)
     motivo_rejeicao = db.Column(db.String(300), nullable=True)
+    # Histórico da última recusa e resposta do solicitante. As referências são
+    # fracas para não alterar a tabela de usuários já existente.
+    rejeitado_por_id = db.Column(db.Integer, nullable=True)
+    data_rejeicao = db.Column(db.DateTime, nullable=True)
+    justificativa_rejeicao = db.Column(db.String(1000), nullable=True)
+    justificada_por_id = db.Column(db.Integer, nullable=True)
+    data_justificativa = db.Column(db.DateTime, nullable=True)
 
     # Baixa do comprador (status 'Atendida') — também referências fracas
     atendida_por_id = db.Column(db.Integer, nullable=True)
@@ -96,6 +103,11 @@ class SolicitacaoCompra(db.Model):
             'aprovador_nome': self._nome_usuario(self.aprovador_id),
             'data_decisao': self.data_decisao.isoformat() if self.data_decisao else None,
             'motivo_rejeicao': self.motivo_rejeicao,
+            'rejeitado_por_nome': self._nome_usuario(self.rejeitado_por_id),
+            'data_rejeicao': self.data_rejeicao.isoformat() if self.data_rejeicao else None,
+            'justificativa_rejeicao': self.justificativa_rejeicao,
+            'justificada_por_nome': self._nome_usuario(self.justificada_por_id),
+            'data_justificativa': self.data_justificativa.isoformat() if self.data_justificativa else None,
             'atendida_por_nome': self._nome_usuario(self.atendida_por_id),
             'data_atendimento': self.data_atendimento.isoformat() if self.data_atendimento else None,
             'observacao_atendimento': self.observacao_atendimento,

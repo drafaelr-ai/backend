@@ -1218,6 +1218,11 @@ def run_auto_migration():
                 aprovador_id        INTEGER,
                 data_decisao        TIMESTAMP,
                 motivo_rejeicao     VARCHAR(300),
+                rejeitado_por_id    INTEGER,
+                data_rejeicao       TIMESTAMP,
+                justificativa_rejeicao VARCHAR(1000),
+                justificada_por_id  INTEGER,
+                data_justificativa  TIMESTAMP,
                 atendida_por_id     INTEGER,
                 data_atendimento    TIMESTAMP,
                 observacao_atendimento VARCHAR(300),
@@ -1272,6 +1277,14 @@ def run_auto_migration():
         cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS atendida_por_id INTEGER;")
         cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS data_atendimento TIMESTAMP;")
         cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS observacao_atendimento VARCHAR(300);")
+
+        # Recusa com justificativa do solicitante e novo envio para aprovação.
+        # Colunas aditivas mantêm a compatibilidade das bases já existentes.
+        cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS rejeitado_por_id INTEGER;")
+        cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS data_rejeicao TIMESTAMP;")
+        cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS justificativa_rejeicao VARCHAR(1000);")
+        cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS justificada_por_id INTEGER;")
+        cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS data_justificativa TIMESTAMP;")
 
         # Anexo da própria solicitação (lista de materiais/projeto) — aditivo.
         cur.execute("ALTER TABLE solicitacao_compra ADD COLUMN IF NOT EXISTS arquivo_url VARCHAR(500);")

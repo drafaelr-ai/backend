@@ -514,6 +514,10 @@ def detalhe_solicitacao(sol_id):
     out['pode_reabrir'] = _pode_reabrir(s, user)
     out['pode_editar'] = _pode_editar(s, user)
     out['pode_desaprovar'] = s.status == 'Aprovada' and _eh_aprovador(user, cfg)
+    out['pode_justificar_rejeicao'] = (
+        s.status == 'Rejeitada'
+        and (user.role == 'master' or s.solicitante_id == user.id)
+    )
     out['entrega'] = s.entrega.to_dict() if s.entrega else None
     return jsonify(out), 200
 
@@ -934,6 +938,8 @@ def rejeitar_solicitacao(sol_id):
     s = SolicitacaoCompra.query.get(sol_id)
     if not s:
         return jsonify({"erro": "Solicitação não encontrada."}), 404
+    if not _solicitacao_visivel(s, user):
+        return jsonify({"erro": "Acesso negado a esta solicitação."}), 403
     cfg = _config()
     if not _eh_aprovador(user, cfg):
         return jsonify({"erro": "Só aprovadores podem rejeitar solicitações."}), 403
@@ -950,6 +956,12 @@ def rejeitar_solicitacao(sol_id):
         s.motivo_rejeicao = motivo[:300]
         s.aprovador_id = user.id
         s.data_decisao = datetime.utcnow()
+        s.rejeitado_por_id = user.id
+        s.data_rejeicao = s.data_decisao
+        # Uma nova recusa invalida a justificativa do ciclo anterior.
+        s.justificativa_rejeicao = None
+        s.justificada_por_id = None
+        s.data_justificativa = None
         db.session.commit()
     except Exception as e:
         db.session.rollback()
@@ -964,6 +976,54 @@ def rejeitar_solicitacao(sol_id):
         solicitacao=s, origem_id=user.id,
     )
     return jsonify(s.to_dict(incluir_detalhes=True)), 200
+
+
+@solicitacoes_bp.route('/<int:sol_id>/justificar-rejeicao', methods=['PATCH'])
+@jwt_required()
+def justificar_rejeicao_solicitacao(sol_id):
+    """Permite ao solicitante responder à recusa e devolver o pedido para
+    uma nova decisão, preservando as cotações e o motivo da recusa."""
+    user = get_current_user()
+    s = SolicitacaoCompra.query.get(sol_id)
+    if not s:
+        return jsonify({"erro": "Solicitação não encontrada."}), 404
+    if not _solicitacao_visivel(s, user):
+        return jsonify({"erro": "Acesso negado a esta solicitação."}), 403
+    if user.role != 'master' and s.solicitante_id != user.id:
+        return jsonify({"erro": "Só quem criou a solicitação pode justificar a recusa."}), 403
+    if s.status != 'Rejeitada':
+        return jsonify({"erro": "Somente solicitações rejeitadas podem ser justificadas."}), 400
+
+    dados = request.get_json(silent=True) or {}
+    justificativa = (dados.get('justificativa') or '').strip()
+    if not justificativa:
+        return jsonify({"erro": "justificativa é obrigatória para reenviar a solicitação."}), 400
+
+    try:
+        s.justificativa_rejeicao = justificativa[:1000]
+        s.justificada_por_id = user.id
+        s.data_justificativa = datetime.utcnow()
+        s.status = 'Aguardando aprovação'
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.exception("Solicitações: erro ao justificar recusa: %s", e)
+        return jsonify({"erro": "Erro interno ao reenviar para aprovação."}), 500
+
+    cfg = _config()
+    _notificar_ids(
+        _ids_que_aprovam(cfg),
+        tipo='solicitacao_rejustificada',
+        titulo=f"↩️ Solicitação #{s.id} justificada e reenviada",
+        mensagem=(f"{user.username} justificou a recusa de {_resumo_itens(s)}. "
+                  "A solicitação aguarda nova aprovação."),
+        solicitacao=s, origem_id=user.id,
+    )
+    out = s.to_dict(incluir_detalhes=True)
+    out['pode_aprovar'] = _eh_aprovador(user, cfg)
+    out['limite_valor'] = cfg.limite_valor if cfg else None
+    out['pode_justificar_rejeicao'] = False
+    return jsonify(out), 200
 
 
 @solicitacoes_bp.route('/<int:sol_id>/devolver', methods=['PATCH'])
