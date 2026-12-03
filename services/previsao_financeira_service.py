@@ -8,7 +8,9 @@ from models.cronograma_financeiro_servico import CronogramaFinanceiroTitulo
 from models.lancamento import Lancamento
 from models.pagamento_futuro import PagamentoFuturo
 from models.pagamento_parcelado import PagamentoParcelado
+from models.pagamento_servico import PagamentoServico
 from models.parcela_individual import ParcelaIndividual
+from models.servico import Servico
 
 
 def _centavos(valor, pago=0):
@@ -55,6 +57,15 @@ def titulos_em_aberto(obras):
     for lancamento in lancamentos:
         adicionar('lancamento', lancamento, _centavos(lancamento.valor_total, lancamento.valor_pago),
                   lancamento.descricao, lancamento.obra_id, lancamento.fornecedor)
+
+    pagamentos = (db.session.query(PagamentoServico, Servico)
+                  .join(Servico, PagamentoServico.servico_id == Servico.id)
+                  .filter(Servico.obra_id.in_(obras),
+                          PagamentoServico.status.in_(['A Pagar', 'Pendente', 'Previsto', 'Vencido']),
+                          PagamentoServico.valor_total > func.coalesce(PagamentoServico.valor_pago, 0)))
+    for pagamento, servico in pagamentos:
+        adicionar('pagamento_servico', pagamento, _centavos(pagamento.valor_total, pagamento.valor_pago),
+                  servico.nome, servico.obra_id, pagamento.fornecedor)
 
     boletos = Boleto.query.filter(Boleto.obra_id.in_(obras), Boleto.status.in_(['Pendente', 'Vencido']))
     for boleto in boletos:

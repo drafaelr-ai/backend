@@ -114,11 +114,14 @@ class CronogramaFinanceiroTest(unittest.TestCase):
             futuro = PagamentoFuturo(obra_id=self.obra_id, descricao='Frete', valor=30, data_vencimento=vencimento)
             pago = PagamentoFuturo(obra_id=self.obra_id, descricao='Compra baixada',
                                    valor=80, data_vencimento=vencimento, status='Pago')
+            servico_a_pagar = PagamentoServico(servico_id=self.servico_id, data=vencimento,
+                                               data_vencimento=vencimento, tipo_pagamento='material',
+                                               valor_total=120, valor_pago=20, status='A Pagar')
             externo = PagamentoFuturo(obra_id=self.outra_obra_id, descricao='Conta de outra obra',
                                       valor=99, data_vencimento=vencimento)
             parcelado = PagamentoParcelado(obra_id=self.obra_id, descricao='Equipamento', numero_parcelas=2,
                                             valor_total=200, valor_parcela=100, data_primeira_parcela=vencimento)
-            db.session.add_all([conta, sem_data, boleto, duplicado, futuro, pago, externo, parcelado])
+            db.session.add_all([conta, sem_data, boleto, duplicado, futuro, pago, externo, parcelado, servico_a_pagar])
             db.session.flush()
             db.session.add(ParcelaIndividual(pagamento_parcelado_id=parcelado.id, numero_parcela=1,
                                             valor_parcela=100, data_vencimento=vencimento, status='Pendente'))
@@ -130,7 +133,8 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         self.assertEqual(self.client.get(f'{rota}?obra_id={self.outra_obra_id}', headers=self.headers).status_code, 403)
         itens = self.client.get(rota, headers=self.headers).get_json()['lancamentos']
         self.assertEqual({item['nome'] for item in itens},
-                         {'Compra parcial', 'Aluguel', 'Frete', 'Equipamento · Parcela 1/2', 'Conta sem vencimento'})
+                         {'Compra parcial', 'Aluguel', 'Frete', 'Equipamento · Parcela 1/2', 'Conta sem vencimento', 'Pintura'})
+        self.assertEqual(next(item['total_centavos'] for item in itens if item['tipo'] == 'pagamento_servico'), 10000)
         id_conta = f'lancamento:{conta_id}'
         id_sem_data = f'lancamento:{sem_data_id}'
         self.assertEqual(next(item['total_centavos'] for item in itens if item['id'] == id_conta), 10005)
