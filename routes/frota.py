@@ -76,6 +76,11 @@ BUCKET_FROTA = 'frota-arquivos'
 _VEICULO_TIPOS = {'carro', 'caminhonete', 'caminhao', 'moto', 'maquina', 'outro'}
 _VEICULO_STATUS = {'ativo', 'em_manutencao', 'vendido', 'inativo'}
 _DOC_TIPOS = {'crlv', 'seguro', 'ipva', 'licenciamento', 'outro'}
+_DOC_LIMITE_BYTES = 10 * 1024 * 1024
+_DOC_FORMATOS = {
+    '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.png': 'image/png', '.webp': 'image/webp', '.heic': 'image/heic', '.heif': 'image/heif',
+}
 _MANUT_TIPOS = {'preventiva', 'corretiva'}
 _MULTA_STATUS = {'pendente', 'paga', 'contestada'}
 _DESTINO_TIPOS = {'obra', 'imovel', 'sem_local'}
@@ -874,6 +879,39 @@ def remover_condutor(condutor_id):
 
 # ---------------------------------------------------------------- documentos
 
+def _anexar_documento(arquivo):
+    if not arquivo:
+        return None, None
+    extensao = os.path.splitext(arquivo.filename)[1].lower()
+    mime = _DOC_FORMATOS.get(extensao)
+    if mime is None:
+        return None, (jsonify(erro='Escolha um PDF ou uma imagem JPG, PNG, WebP ou HEIC/HEIF.'), 400)
+    arquivo.seek(0, os.SEEK_END)
+    tamanho = arquivo.tell()
+    arquivo.seek(0)
+    if not 0 < tamanho <= _DOC_LIMITE_BYTES:
+        return None, (jsonify(erro='O arquivo deve ter entre 1 byte e 10 MB.'), 400)
+
+    inicio = arquivo.read(16)
+    arquivo.seek(0)
+    assinaturas = {
+        'application/pdf': inicio.startswith(b'%PDF-'),
+        'image/jpeg': inicio.startswith(b'\xff\xd8\xff'),
+        'image/png': inicio.startswith(b'\x89PNG\r\n\x1a\n'),
+        'image/webp': inicio.startswith(b'RIFF') and inicio[8:12] == b'WEBP',
+        'image/heic': inicio[4:8] == b'ftyp',
+        'image/heif': inicio[4:8] == b'ftyp',
+    }
+    if not assinaturas[mime]:
+        return None, (jsonify(erro='O conteúdo do arquivo não corresponde ao formato indicado.'), 400)
+    arquivo.headers['Content-Type'] = mime
+    try:
+        return storage_service.upload_arquivo(arquivo, 'documentos', bucket=BUCKET_FROTA), None
+    except Exception:
+        logger.exception('Frota: erro ao enviar documento do veículo')
+        return None, (jsonify(erro='Não foi possível anexar o arquivo. Tente novamente.'), 503)
+
+
 @frota_bp.route('/veiculos/<int:veiculo_id>/documentos', methods=['GET'])
 @jwt_required()
 def listar_documentos(veiculo_id):
@@ -908,7 +946,9 @@ def criar_documento(veiculo_id):
         if tipo not in _DOC_TIPOS:
             return jsonify({"erro": f"tipo inválido (use {sorted(_DOC_TIPOS)})"}), 400
 
-        arquivo_url, anexo_falhou = _upload_best_effort(arquivo, 'documentos')
+        arquivo_url, erro = _anexar_documento(arquivo)
+        if erro:
+            return erro
         doc = FrotaDocumento(
             veiculo_id=veiculo.id,
             tipo=tipo,
@@ -920,10 +960,7 @@ def criar_documento(veiculo_id):
         )
         db.session.add(doc)
         db.session.commit()
-        out = doc.to_dict()
-        if anexo_falhou:
-            out['aviso'] = 'Documento salvo, mas o upload do arquivo falhou.'
-        return jsonify(out), 201
+        return jsonify(doc.to_dict()), 201
     except Exception as e:
         db.session.rollback()
         logger.exception("Erro em POST /frota/veiculos/<id>/documentos")
@@ -945,6 +982,10 @@ def editar_documento(doc_id):
             tipo = (dados.get('tipo') or '').strip()
             if tipo not in _DOC_TIPOS:
                 return jsonify({"erro": f"tipo inválido (use {sorted(_DOC_TIPOS)})"}), 400
+        arquivo_url, erro = _anexar_documento(arquivo)
+        if erro:
+            return erro
+        if 'tipo' in dados:
             doc.tipo = tipo
         if 'descricao' in dados:
             doc.descricao = (dados.get('descricao') or '').strip() or None
@@ -954,19 +995,10 @@ def editar_documento(doc_id):
             doc.valor = _to_num(dados.get('valor'))
         if 'observacao' in dados:
             doc.observacao = (dados.get('observacao') or '').strip() or None
-        aviso = None
-        if arquivo:
-            arquivo_url, anexo_falhou = _upload_best_effort(arquivo, 'documentos')
-            if arquivo_url:
-                doc.arquivo_url = arquivo_url
-            if anexo_falhou:
-                aviso = 'Documento salvo, mas o upload do arquivo falhou.'
-
+        if arquivo_url:
+            doc.arquivo_url = arquivo_url
         db.session.commit()
-        out = doc.to_dict()
-        if aviso:
-            out['aviso'] = aviso
-        return jsonify(out), 200
+        return jsonify(doc.to_dict()), 200
     except Exception as e:
         db.session.rollback()
         logger.exception("Erro em PUT /frota/documentos/<id>")

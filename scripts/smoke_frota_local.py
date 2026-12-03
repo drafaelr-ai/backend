@@ -11,7 +11,9 @@ Uso: cd backend && python scripts/smoke_frota_local.py
 import os
 import sys
 import json
+from io import BytesIO
 from datetime import date, timedelta
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -23,7 +25,7 @@ from flask_jwt_extended import create_access_token
 from extensions import db, jwt
 import models  # noqa: F401 — registra todos os models no metadata
 from models import User, Obra, FrotaVeiculo
-from routes.frota import frota_bp
+from routes.frota import frota_bp, storage_service
 
 app = Flask(__name__)
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
@@ -218,6 +220,38 @@ with app.app_context():
 
         r = c.post(f'/frota/veiculos/{veic_id}/documentos', json={'tipo': 'nota'}, headers=h_master)
         check('POST documento tipo inválido -> 400', r.status_code == 400)
+
+        rota_docs = f'/frota/veiculos/{veic_id}/documentos'
+        rota_doc = f'/frota/documentos/{doc_id}'
+        pdf = b'%PDF-1.7\nDocumento de teste'
+        with patch.object(storage_service, 'upload_arquivo', return_value='documentos/primeiro_crlv.pdf') as upload:
+            r = c.put(rota_doc, data={'arquivo': (BytesIO(pdf), 'crlv.pdf')}, headers=h_master)
+            out = r.get_json()
+            check('anexar PDF ao documento existente -> 200',
+                  r.status_code == 200 and out['arquivo_url'] == 'documentos/primeiro_crlv.pdf')
+            check('anexar preserva tipo e vencimento',
+                  out['tipo'] == doc['tipo'] and out['data_vencimento'] == doc['data_vencimento'])
+            check('anexo fica no bucket privado de frota',
+                  upload.call_args.args[1] == 'documentos' and upload.call_args.kwargs['bucket'] == 'frota-arquivos')
+        with patch.object(storage_service, 'signed_url', return_value='https://example.test/crlv.pdf'):
+            r = c.get(f'/frota/arquivo/documento/{doc_id}', headers=h_master)
+            check('abrir anexo autenticado -> 200', r.status_code == 200 and r.get_json().get('url'))
+            r = c.get(f'/frota/arquivo/documento/{doc_id}', headers=h_restrito)
+            check('arquivo exige permissão de Frota', r.status_code == 403)
+        with patch.object(storage_service, 'upload_arquivo', side_effect=RuntimeError('Storage indisponível')):
+            r = c.put(rota_doc, data={'arquivo': (BytesIO(pdf), 'novo.pdf')}, headers=h_master)
+            check('erro ao substituir anexo -> 503', r.status_code == 503)
+            r = c.post(rota_docs, data={'tipo': 'seguro', 'arquivo': (BytesIO(pdf), 'novo.pdf')}, headers=h_master)
+            check('erro no upload de novo documento -> 503', r.status_code == 503)
+        docs = c.get(rota_docs, headers=h_master).get_json()
+        check('falha preserva anexo anterior e não cria documento vazio',
+              len(docs) == 1 and docs[0]['arquivo_url'] == 'documentos/primeiro_crlv.pdf')
+        r = c.put(rota_doc, data={'arquivo': (BytesIO(b'<html>'), 'crlv.pdf')}, headers=h_master)
+        check('arquivo incompatível com formato -> 400', r.status_code == 400)
+        with patch.object(storage_service, 'upload_arquivo', return_value='documentos/seguro.pdf'):
+            r = c.post(rota_docs, data={'tipo': 'seguro', 'arquivo': (BytesIO(pdf), 'seguro.pdf')}, headers=h_master)
+            check('novo documento com anexo -> 201',
+                  r.status_code == 201 and r.get_json()['arquivo_url'] == 'documentos/seguro.pdf')
 
         print('\n=== manutenções ===')
         r = c.post('/frota/manutencoes', json={
