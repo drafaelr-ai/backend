@@ -161,16 +161,24 @@ with app.app_context():
         r = c.post('/solicitacoes', json={'obra_id': obra_arq_id, 'itens': [{'descricao': 'x', 'quantidade': 1}]},
                    headers=h_master)
         check('POST obra arquivada -> 400', r.status_code == 400)
-        r = c.post('/solicitacoes', json={'obra_id': obra1_id, 'itens': []}, headers=h_sol)
+        r = c.post('/solicitacoes', json={'obra_id': obra1_id, 'observacao': 'Para a obra', 'itens': []}, headers=h_sol)
         check('POST sem itens -> 400', r.status_code == 400)
-        r = c.post('/solicitacoes', json={'obra_id': obra1_id, 'itens': [{'quantidade': 5}]}, headers=h_sol)
+        r = c.post('/solicitacoes', json={'obra_id': obra1_id, 'observacao': 'Para a obra',
+                                          'itens': [{'quantidade': 5}]}, headers=h_sol)
         check('POST item sem descrição -> 400', r.status_code == 400)
         r = c.post('/solicitacoes', json={'obra_id': obra1_id,
+                                          'observacao': 'Para a obra',
                                           'itens': [{'descricao': 'Cimento', 'quantidade': 0}]}, headers=h_sol)
         check('POST quantidade zero -> 400', r.status_code == 400)
         r = c.post('/solicitacoes', json={'obra_id': obra1_id, 'tipo': 'Banana',
                                           'itens': [{'descricao': 'Cimento', 'quantidade': 1}]}, headers=h_sol)
         check('POST tipo inválido -> 400', r.status_code == 400)
+
+        r = c.post('/solicitacoes', json={
+            'obra_id': obra1_id, 'itens': [{'descricao': 'Cimento', 'quantidade': 1}],
+        }, headers=h_sol)
+        check('POST material sem justificativa -> 400',
+              r.status_code == 400 and 'justificativa' in r.get_json().get('erro', ''))
 
         r = c.post('/solicitacoes', json={
             'obra_id': obra1_id,
@@ -475,6 +483,7 @@ with app.app_context():
 
         r = c.post('/solicitacoes', json={
             'obra_id': obra1_id,
+            'observacao': 'Fixação das formas da laje',
             'itens': [{'descricao': 'Pregos 17x21', 'quantidade': 10, 'unidade': 'kg'}],
         }, headers=h_sol)
         sol2 = json.loads(r.data)
@@ -500,6 +509,7 @@ with app.app_context():
         print('\n=== rejeição ===')
         r = c.post('/solicitacoes', json={
             'obra_id': obra1_id,
+            'observacao': 'Preparo de argamassa',
             'itens': [{'descricao': 'Betoneira', 'quantidade': 1}],
         }, headers=h_sol)
         sol3 = json.loads(r.data)
@@ -520,6 +530,7 @@ with app.app_context():
         print('\n=== cancelamento ===')
         r = c.post('/solicitacoes', json={
             'obra_id': obra1_id,
+            'observacao': 'Armadura da laje',
             'itens': [{'descricao': 'Vergalhão 10mm', 'quantidade': 30, 'unidade': 'br'}],
         }, headers=h_sol)
         sol4 = json.loads(r.data)
@@ -745,6 +756,7 @@ with app.app_context():
         # PDF precisam aguentar sem estourar.
         r = c.post('/solicitacoes', json={
             'obra_id': obra1_id,
+            'observacao': 'Abastecimento do canteiro',
             'itens': [{'descricao': (f'Item volumoso {n} ' + 'x' * 280)[:300],
                        'quantidade': n + 1, 'unidade': 'un'} for n in range(60)],
         }, headers=h_sol)
