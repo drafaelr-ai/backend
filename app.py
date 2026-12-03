@@ -82,7 +82,7 @@ from models.planejamento_fechamento import PlanejamentoFechamento  # noqa: F401
 from routes import (
     notificacoes_bp, bi_bp, diario_bp, auth_bp, admin_bp, sid_bp,
     caixa_bp, servicos_bp, boletos_bp, lancamentos_bp,
-    cronograma_bp, orcamento_eng_bp, obras_bp, superlink_bp,
+    cronograma_bp, cronograma_financeiro_bp, orcamento_eng_bp, obras_bp, superlink_bp,
     rh_bp, frota_bp, abastecimento_publico_bp, solicitacoes_bp,
     almoxarifado_bp, home_bp, planejamento_bp, telegram_bp,
     efrotas_bp,
@@ -219,6 +219,7 @@ def create_app(config_class=Config):
     app.register_blueprint(boletos_bp)
     app.register_blueprint(lancamentos_bp)
     app.register_blueprint(cronograma_bp)
+    app.register_blueprint(cronograma_financeiro_bp)
     app.register_blueprint(orcamento_eng_bp)
     app.register_blueprint(obras_bp)
     app.register_blueprint(superlink_bp)

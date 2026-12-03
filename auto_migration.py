@@ -1536,6 +1536,19 @@ def run_auto_migration():
             )
         logger.info("✅ PLANEJAMENTO: schema, índices e bloqueio do Data API garantidos")
 
+        # Previsão de desembolso, isolada dos lançamentos e pagamentos.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS cronograma_financeiro_servico (
+                servico_id INTEGER PRIMARY KEY REFERENCES servico(id) ON DELETE CASCADE,
+                semana_inicio DATE NOT NULL,
+                valor_semanal_centavos BIGINT NOT NULL,
+                CONSTRAINT ck_cronograma_financeiro_valor CHECK (valor_semanal_centavos > 0)
+            );
+            ALTER TABLE cronograma_financeiro_servico ENABLE ROW LEVEL SECURITY;
+            REVOKE ALL ON TABLE cronograma_financeiro_servico
+                FROM PUBLIC, anon, authenticated, service_role;
+        """)
+
         # =================================================================
         # TELEGRAM (aditivo, idempotente) — vínculo usuário ↔ chat do bot.
         # Toda notificação do sino também sai pelo bot quando o usuário

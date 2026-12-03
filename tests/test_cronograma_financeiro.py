@@ -1,0 +1,98 @@
+import unittest
+
+from flask import Flask
+from flask_jwt_extended import create_access_token
+
+from extensions import db, jwt
+from models import CronogramaFinanceiroServico, Obra, Servico, User
+from routes.cronograma_financeiro import cronograma_financeiro_bp
+
+
+class CronogramaFinanceiroTest(unittest.TestCase):
+    def setUp(self):
+        app = Flask(__name__)
+        app.config.update(
+            SQLALCHEMY_DATABASE_URI='sqlite:///:memory:',
+            JWT_SECRET_KEY='cronograma-financeiro-segredo-local',
+            TESTING=True,
+        )
+        db.init_app(app)
+        jwt.init_app(app)
+        app.register_blueprint(cronograma_financeiro_bp)
+        self.client = app.test_client()
+        with app.app_context():
+            db.metadata.create_all(db.engine, tables=[
+                db.metadata.tables[nome] for nome in (
+                    'obra', 'servico', 'user', 'user_obra_association', 'cronograma_financeiro_servico',
+                )
+            ])
+            obra = Obra(nome='Obra A')
+            outra = Obra(nome='Obra B')
+            usuario = User(username='planejador', password_hash='fixture', obras_permitidas=[obra])
+            sem_modulo = User(
+                username='sem_obras', password_hash='fixture',
+                obras_permitidas=[obra], modulos_permitidos=['frota'],
+            )
+            db.session.add_all([obra, outra, usuario, sem_modulo])
+            db.session.flush()
+            servico = Servico(obra_id=obra.id, nome='Pintura', valor_global_mao_de_obra=600.12,
+                              valor_global_material=400.03)
+            externo = Servico(obra_id=outra.id, nome='Serviço externo')
+            db.session.add_all([servico, externo])
+            db.session.flush()
+            self.rota = f'/obras/{obra.id}/cronograma-financeiro/semanal'
+            self.servico = f'{self.rota}/servicos/{servico.id}'
+            self.servico_externo = f'{self.rota}/servicos/{externo.id}'
+            self.outra_rota = f'/obras/{outra.id}/cronograma-financeiro/semanal'
+            self.headers = self._autorizacao(usuario)
+            self.headers_sem_modulo = self._autorizacao(sem_modulo)
+            db.session.commit()
+
+    @staticmethod
+    def _autorizacao(usuario):
+        return {'Authorization': f'Bearer {create_access_token(identity=str(usuario.id))}'}
+
+    def test_leitura_salvamento_e_remocao(self):
+        servicos = self.client.get(self.rota, headers=self.headers).get_json()['servicos']
+        self.assertEqual(len(servicos), 1)
+        self.assertEqual(servicos[0]['total_centavos'], 100015)
+        self.assertIsNone(servicos[0]['previsao'])
+        payload = {'semana_inicio': '2026-12-03', 'valor_semanal_centavos': 30000}
+        for _ in range(2):
+            response = self.client.put(self.servico, json=payload, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()['previsao']['semana_inicio'], '2026-11-30')
+        payload['valor_semanal_centavos'] = 12000
+        self.assertEqual(self.client.put(self.servico, json=payload, headers=self.headers).status_code, 200)
+        servido = self.client.get(self.rota, headers=self.headers).get_json()['servicos'][0]
+        self.assertEqual(servido['previsao']['valor_semanal_centavos'], 12000)
+        self.assertEqual(servido['total_centavos'], 100015)
+        resposta = self.client.delete(self.servico, headers=self.headers)
+        self.assertEqual(resposta.status_code, 200)
+        self.assertIsNone(resposta.get_json()['previsao'])
+        self.assertEqual(self.client.delete(self.servico, headers=self.headers).status_code, 200)
+        self.assertIsNone(self.client.get(self.rota, headers=self.headers).get_json()['servicos'][0]['previsao'])
+
+    def test_isolamento_por_modulo_e_obra(self):
+        self.assertEqual(self.client.get(self.rota).status_code, 401)
+        self.assertEqual(self.client.get(self.rota, headers=self.headers_sem_modulo).status_code, 403)
+        self.assertEqual(self.client.get(self.outra_rota, headers=self.headers).status_code, 403)
+        payload = {'semana_inicio': '2026-12-03', 'valor_semanal_centavos': 30000}
+        self.assertEqual(self.client.put(self.servico_externo, json=payload, headers=self.headers).status_code, 404)
+        self.assertEqual(self.client.delete(self.servico_externo, headers=self.headers).status_code, 404)
+
+    def test_valida_datas_e_valores(self):
+        for valor in (True, 0, -1, 300.5, 100016):
+            resposta = self.client.put(self.servico, headers=self.headers, json={
+                'semana_inicio': '2026-12-03', 'valor_semanal_centavos': valor,
+            })
+            self.assertEqual(resposta.status_code, 400)
+        for inicio in ('2026-02-30', '9999-12-31'):
+            resposta = self.client.put(self.servico, headers=self.headers, json={
+                'semana_inicio': inicio, 'valor_semanal_centavos': 30000,
+            })
+            self.assertEqual(resposta.status_code, 400)
+
+
+if __name__ == '__main__':
+    unittest.main()
