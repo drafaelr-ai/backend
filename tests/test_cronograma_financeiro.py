@@ -4,7 +4,7 @@ from flask import Flask
 from flask_jwt_extended import create_access_token
 
 from extensions import db, jwt
-from models import CronogramaFinanceiroServico, Obra, Servico, User
+from models import Obra, Servico, User
 from routes.cronograma_financeiro import cronograma_financeiro_bp
 
 
@@ -19,11 +19,13 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         db.init_app(app)
         jwt.init_app(app)
         app.register_blueprint(cronograma_financeiro_bp)
+        self.app = app
         self.client = app.test_client()
         with app.app_context():
             db.metadata.create_all(db.engine, tables=[
                 db.metadata.tables[nome] for nome in (
                     'obra', 'servico', 'user', 'user_obra_association', 'cronograma_financeiro_servico',
+                    'cronograma_financeiro_grupo', 'cronograma_financeiro_grupo_item',
                 )
             ])
             obra = Obra(nome='Obra A')
@@ -41,6 +43,9 @@ class CronogramaFinanceiroTest(unittest.TestCase):
             db.session.add_all([servico, externo])
             db.session.flush()
             self.rota = f'/obras/{obra.id}/cronograma-financeiro/semanal'
+            self.obra_id = obra.id
+            self.servico_id = servico.id
+            self.externo_id = externo.id
             self.servico = f'{self.rota}/servicos/{servico.id}'
             self.servico_externo = f'{self.rota}/servicos/{externo.id}'
             self.outra_rota = f'/obras/{outra.id}/cronograma-financeiro/semanal'
@@ -92,6 +97,48 @@ class CronogramaFinanceiroTest(unittest.TestCase):
                 'semana_inicio': inicio, 'valor_semanal_centavos': 30000,
             })
             self.assertEqual(resposta.status_code, 400)
+
+    def test_grupo_isola_itens_e_preserva_previsao_individual(self):
+        with self.app.app_context():
+            material = Servico(obra_id=self.obra_id, nome='Materiais', valor_global_material=250)
+            outro = Servico(obra_id=self.obra_id, nome='Outros materiais', valor_global_material=50)
+            db.session.add_all([material, outro])
+            db.session.flush()
+            material_id, outro_id = material.id, outro.id
+            db.session.commit()
+
+        previsao = {'semana_inicio': '2026-12-03', 'valor_semanal_centavos': 40000}
+        self.assertEqual(self.client.put(self.servico, json=previsao, headers=self.headers).status_code, 200)
+        rota_grupos = f'{self.rota}/grupos'
+        dados = {'nome': 'Pintura e materiais', 'servico_ids': [self.servico_id, material_id]}
+        for ids in ([material_id, self.externo_id], [material_id, material_id]):
+            self.assertEqual(self.client.post(rota_grupos, headers=self.headers,
+                                             json={**dados, 'servico_ids': ids}).status_code, 400)
+        criado = self.client.post(rota_grupos, json=dados, headers=self.headers)
+        self.assertEqual(criado.status_code, 201)
+        grupo = criado.get_json()
+        self.assertEqual(grupo['total_centavos'], 125015)
+        self.assertIsNone(grupo['previsao'])
+        self.assertEqual(self.client.post(rota_grupos, json=dados, headers=self.headers).status_code, 409)
+
+        rota_grupo = f'{rota_grupos}/{grupo["id"]}'
+        novo = self.client.put(rota_grupo, headers=self.headers,
+                               json={**dados, 'servico_ids': [self.servico_id, material_id, outro_id]})
+        self.assertEqual(novo.status_code, 200)
+        self.assertEqual(novo.get_json()['total_centavos'], 130015)
+        salvo = self.client.put(f'{rota_grupo}/previsao', json=previsao, headers=self.headers)
+        self.assertEqual(salvo.status_code, 200)
+        self.assertEqual(salvo.get_json()['previsao']['semana_inicio'], '2026-11-30')
+        self.assertEqual(self.client.put(self.servico, json=previsao, headers=self.headers).status_code, 409)
+        atuais = self.client.get(self.rota, headers=self.headers).get_json()
+        self.assertEqual(atuais['grupos'][0], salvo.get_json())
+        self.assertEqual(next(s for s in atuais['servicos'] if s['id'] == self.servico_id)['previsao'],
+                         salvo.get_json()['previsao'])
+        self.assertEqual(self.client.delete(rota_grupo, headers=self.headers).status_code, 204)
+        atuais = self.client.get(self.rota, headers=self.headers).get_json()
+        self.assertEqual(atuais['grupos'], [])
+        self.assertTrue(next(s for s in atuais['servicos'] if s['id'] == self.servico_id)['previsao'])
+        self.assertEqual(self.client.post(rota_grupos, json=dados, headers=self.headers).status_code, 201)
 
 
 if __name__ == '__main__':

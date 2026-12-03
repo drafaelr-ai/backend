@@ -1547,6 +1547,33 @@ def run_auto_migration():
             ALTER TABLE cronograma_financeiro_servico ENABLE ROW LEVEL SECURITY;
             REVOKE ALL ON TABLE cronograma_financeiro_servico
                 FROM PUBLIC, anon, authenticated, service_role;
+
+            CREATE TABLE IF NOT EXISTS cronograma_financeiro_grupo (
+                id SERIAL PRIMARY KEY,
+                obra_id INTEGER NOT NULL REFERENCES obra(id) ON DELETE CASCADE,
+                nome VARCHAR(100) NOT NULL,
+                semana_inicio DATE,
+                valor_semanal_centavos BIGINT,
+                CONSTRAINT ck_cronograma_financeiro_grupo_previsao CHECK (
+                    (semana_inicio IS NULL AND valor_semanal_centavos IS NULL) OR
+                    (semana_inicio IS NOT NULL AND valor_semanal_centavos IS NOT NULL AND valor_semanal_centavos > 0)
+                )
+            );
+            CREATE INDEX IF NOT EXISTS ix_cronograma_financeiro_grupo_obra_id
+                ON cronograma_financeiro_grupo (obra_id);
+
+            CREATE TABLE IF NOT EXISTS cronograma_financeiro_grupo_item (
+                servico_id INTEGER PRIMARY KEY REFERENCES servico(id) ON DELETE CASCADE,
+                grupo_id INTEGER NOT NULL REFERENCES cronograma_financeiro_grupo(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS ix_cronograma_financeiro_grupo_item_grupo_id
+                ON cronograma_financeiro_grupo_item (grupo_id);
+            ALTER TABLE cronograma_financeiro_grupo ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE cronograma_financeiro_grupo_item ENABLE ROW LEVEL SECURITY;
+            REVOKE ALL ON TABLE cronograma_financeiro_grupo, cronograma_financeiro_grupo_item
+                FROM PUBLIC, anon, authenticated, service_role;
+            REVOKE ALL ON SEQUENCE cronograma_financeiro_grupo_id_seq
+                FROM PUBLIC, anon, authenticated, service_role;
         """)
 
         # =================================================================

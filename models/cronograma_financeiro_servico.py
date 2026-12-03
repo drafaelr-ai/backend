@@ -12,3 +12,30 @@ class CronogramaFinanceiroServico(db.Model):
     )
     semana_inicio = db.Column(db.Date, nullable=False)
     valor_semanal_centavos = db.Column(db.BigInteger, nullable=False)
+
+
+class CronogramaFinanceiroGrupo(db.Model):
+    __tablename__ = 'cronograma_financeiro_grupo'
+    __table_args__ = (
+        db.CheckConstraint(
+            '(semana_inicio IS NULL AND valor_semanal_centavos IS NULL) OR '
+            '(semana_inicio IS NOT NULL AND valor_semanal_centavos IS NOT NULL AND valor_semanal_centavos > 0)',
+            name='ck_cronograma_financeiro_grupo_previsao',
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    obra_id = db.Column(db.Integer, db.ForeignKey('obra.id', ondelete='CASCADE'), nullable=False, index=True)
+    nome = db.Column(db.String(100), nullable=False)
+    semana_inicio = db.Column(db.Date)
+    valor_semanal_centavos = db.Column(db.BigInteger)
+    itens = db.relationship('CronogramaFinanceiroGrupoItem', cascade='all, delete-orphan')
+
+
+class CronogramaFinanceiroGrupoItem(db.Model):
+    __tablename__ = 'cronograma_financeiro_grupo_item'
+
+    servico_id = db.Column(db.Integer, db.ForeignKey('servico.id', ondelete='CASCADE'), primary_key=True)
+    grupo_id = db.Column(
+        db.Integer, db.ForeignKey('cronograma_financeiro_grupo.id', ondelete='CASCADE'), nullable=False, index=True,
+    )

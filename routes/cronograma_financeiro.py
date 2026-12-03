@@ -3,9 +3,14 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
+from sqlalchemy.orm import selectinload
 
 from extensions import db
-from models.cronograma_financeiro_servico import CronogramaFinanceiroServico
+from models.cronograma_financeiro_servico import (
+    CronogramaFinanceiroGrupo,
+    CronogramaFinanceiroGrupoItem,
+    CronogramaFinanceiroServico,
+)
 from models.obra import Obra
 from models.servico import Servico
 from services.auth_service import get_current_user, user_has_access_to_obra, user_tem_modulo
@@ -16,13 +21,14 @@ cronograma_financeiro_bp = Blueprint('cronograma_financeiro', __name__)
 CRONOGRAMA_URL = '/obras/<int:obra_id>/cronograma-financeiro/semanal'
 
 
-def _acesso_obra(obra_id):
+def _acesso_obra(obra_id, bloquear=False):
     user = get_current_user()
     if not user:
         return jsonify(erro='Usuário não encontrado.'), 401
     if not user_tem_modulo(user, 'obras') or not user_has_access_to_obra(user, obra_id):
         return jsonify(erro='Acesso negado para esta obra.'), 403
-    if db.session.get(Obra, obra_id) is None:
+    # Serializa alterações de previsão e de composição dos grupos da obra.
+    if db.session.get(Obra, obra_id, with_for_update=bloquear) is None:
         return jsonify(erro='Obra não encontrada.'), 404
     return None
 
@@ -41,11 +47,54 @@ def _serializar(servico, plano):
         'id': servico.id,
         'nome': servico.nome,
         'total_centavos': _total_centavos(servico),
-        'previsao': {
-            'semana_inicio': plano.semana_inicio.isoformat(),
-            'valor_semanal_centavos': plano.valor_semanal_centavos,
-        } if plano else None,
+        'previsao': _serializar_previsao(plano),
     }
+
+
+def _serializar_previsao(plano):
+    if not plano or plano.semana_inicio is None:
+        return None
+    return {
+        'semana_inicio': plano.semana_inicio.isoformat(),
+        'valor_semanal_centavos': plano.valor_semanal_centavos,
+    }
+
+
+def _serializar_grupo(grupo, totais):
+    ids = sorted(item.servico_id for item in grupo.itens if item.servico_id in totais)
+    return {
+        'id': grupo.id,
+        'nome': grupo.nome,
+        'servico_ids': ids,
+        'total_centavos': sum(totais[servico_id] for servico_id in ids),
+        'previsao': _serializar_previsao(grupo),
+    }
+
+
+def _validar_previsao(dados, total):
+    if not isinstance(dados, dict):
+        raise ValueError('Informe a semana de início e o valor semanal.')
+    inicio = dados.get('semana_inicio')
+    if not isinstance(inicio, str) or not inicio:
+        raise ValueError('Informe a semana de início.')
+    try:
+        semana_inicio = start_of_week(inicio)
+    except PlanejamentoValidationError as erro:
+        raise ValueError('Informe uma data válida para o início.') from erro
+
+    valor = dados.get('valor_semanal_centavos')
+    if type(valor) is not int or not 0 < valor <= min(total, 2**53 - 1):
+        raise ValueError('O valor semanal deve ser positivo e caber no total a programar.')
+    semanas = (total + valor - 1) // valor
+    if (semanas - 1) * 7 + 6 > (date.max - semana_inicio).days:
+        raise ValueError('A previsão ultrapassa o limite de datas. Aumente o valor semanal.')
+    return semana_inicio, valor
+
+
+def _totais_dos_itens(obra_id, ids):
+    servicos = (Servico.query.filter(Servico.obra_id == obra_id, Servico.id.in_(ids))
+                .order_by(Servico.id).with_for_update().all())
+    return {servico.id: _total_centavos(servico) for servico in servicos}
 
 
 @cronograma_financeiro_bp.get(CRONOGRAMA_URL)
@@ -60,18 +109,29 @@ def listar_previsao_semanal(obra_id):
         .order_by(Servico.nome, Servico.id)
         .all()
     )
-    return jsonify(servicos=[_serializar(servico, plano) for servico, plano in linhas])
+    servicos = [_serializar(servico, plano) for servico, plano in linhas]
+    grupos = (CronogramaFinanceiroGrupo.query.filter_by(obra_id=obra_id)
+              .options(selectinload(CronogramaFinanceiroGrupo.itens))
+              .order_by(CronogramaFinanceiroGrupo.nome, CronogramaFinanceiroGrupo.id).all())
+    totais = {servico['id']: servico['total_centavos'] for servico in servicos}
+    return jsonify(servicos=servicos, grupos=[_serializar_grupo(grupo, totais) for grupo in grupos])
 
 
 @cronograma_financeiro_bp.route(f'{CRONOGRAMA_URL}/servicos/<int:servico_id>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def alterar_previsao_semanal(obra_id, servico_id):
-    if erro := _acesso_obra(obra_id):
+    if erro := _acesso_obra(obra_id, bloquear=True):
         return erro
     # Serializa a criação, a edição e a remoção da previsão do mesmo serviço.
     servico = Servico.query.filter_by(obra_id=obra_id, id=servico_id).with_for_update().first()
     if servico is None:
         return jsonify(erro='Serviço não encontrado nesta obra.'), 404
+
+    membro = db.session.get(CronogramaFinanceiroGrupoItem, servico_id)
+    if membro:
+        grupo = db.session.get(CronogramaFinanceiroGrupo, membro.grupo_id)
+        if grupo and grupo.semana_inicio is not None:
+            return jsonify(erro='Edite a previsão pelo grupo que já está programado.'), 409
 
     plano = db.session.get(CronogramaFinanceiroServico, servico_id)
     if request.method == 'DELETE':
@@ -80,24 +140,10 @@ def alterar_previsao_semanal(obra_id, servico_id):
             db.session.commit()
         return jsonify(_serializar(servico, None))
 
-    dados = request.get_json(silent=True)
-    if not isinstance(dados, dict):
-        return jsonify(erro='Informe a semana de início e o valor semanal.'), 400
-    inicio = dados.get('semana_inicio')
-    if not isinstance(inicio, str) or not inicio:
-        return jsonify(erro='Informe a semana de início.'), 400
     try:
-        semana_inicio = start_of_week(inicio)
-    except PlanejamentoValidationError:
-        return jsonify(erro='Informe uma data válida para o início.'), 400
-
-    valor = dados.get('valor_semanal_centavos')
-    total = _total_centavos(servico)
-    if type(valor) is not int or not 0 < valor <= min(total, 2**53 - 1):
-        return jsonify(erro='O valor semanal deve ser positivo e caber no valor total do serviço.'), 400
-    semanas = (total + valor - 1) // valor
-    if (semanas - 1) * 7 + 6 > (date.max - semana_inicio).days:
-        return jsonify(erro='A previsão ultrapassa o limite de datas. Aumente o valor semanal.'), 400
+        semana_inicio, valor = _validar_previsao(request.get_json(silent=True), _total_centavos(servico))
+    except ValueError as erro:
+        return jsonify(erro=str(erro)), 400
 
     if plano is None:
         plano = CronogramaFinanceiroServico(servico_id=servico_id)
@@ -105,5 +151,78 @@ def alterar_previsao_semanal(obra_id, servico_id):
     plano.semana_inicio = semana_inicio
     plano.valor_semanal_centavos = valor
     resposta = _serializar(servico, plano)
+    db.session.commit()
+    return jsonify(resposta)
+
+
+@cronograma_financeiro_bp.post(f'{CRONOGRAMA_URL}/grupos')
+@cronograma_financeiro_bp.route(f'{CRONOGRAMA_URL}/grupos/<int:grupo_id>', methods=['PUT', 'DELETE'])
+@jwt_required()
+def salvar_grupo(obra_id, grupo_id=None):
+    if erro := _acesso_obra(obra_id, bloquear=True):
+        return erro
+
+    grupo = None
+    if grupo_id is not None:
+        grupo = CronogramaFinanceiroGrupo.query.filter_by(obra_id=obra_id, id=grupo_id).first()
+        if grupo is None:
+            return jsonify(erro='Grupo não encontrado nesta obra.'), 404
+        if request.method == 'DELETE':
+            db.session.delete(grupo)
+            db.session.commit()
+            return '', 204
+
+    dados = request.get_json(silent=True)
+    if not isinstance(dados, dict):
+        return jsonify(erro='Informe o nome e os itens do grupo.'), 400
+    nome = dados.get('nome')
+    if not isinstance(nome, str) or not 0 < len(nome.strip()) <= 100:
+        return jsonify(erro='Informe um nome de até 100 caracteres.'), 400
+    ids = dados.get('servico_ids')
+    if not isinstance(ids, list) or any(type(item) is not int or not 0 < item <= 2**31 - 1 for item in ids):
+        return jsonify(erro='Selecione os itens da obra.'), 400
+    ids = set(ids)
+    if len(ids) < 2:
+        return jsonify(erro='Selecione ao menos dois itens para agrupar.'), 400
+
+    totais = _totais_dos_itens(obra_id, ids)
+    if len(totais) != len(ids):
+        return jsonify(erro='Selecione apenas itens da obra atual.'), 400
+    membros = CronogramaFinanceiroGrupoItem.query.filter(CronogramaFinanceiroGrupoItem.servico_id.in_(ids)).all()
+    if any(membro.grupo_id != grupo_id for membro in membros):
+        return jsonify(erro='Algum item selecionado já pertence a outro grupo.'), 409
+
+    if grupo is None:
+        grupo = CronogramaFinanceiroGrupo(obra_id=obra_id)
+        db.session.add(grupo)
+    grupo.nome = nome.strip()
+    existentes = {item.servico_id: item for item in membros}
+    grupo.itens = [existentes.get(item) or CronogramaFinanceiroGrupoItem(servico_id=item) for item in sorted(ids)]
+    db.session.flush()
+    resposta = _serializar_grupo(grupo, totais)
+    db.session.commit()
+    return jsonify(resposta), 201 if grupo_id is None else 200
+
+
+@cronograma_financeiro_bp.route(f'{CRONOGRAMA_URL}/grupos/<int:grupo_id>/previsao', methods=['PUT', 'DELETE'])
+@jwt_required()
+def alterar_previsao_grupo(obra_id, grupo_id):
+    if erro := _acesso_obra(obra_id, bloquear=True):
+        return erro
+    grupo = CronogramaFinanceiroGrupo.query.filter_by(obra_id=obra_id, id=grupo_id).first()
+    if grupo is None:
+        return jsonify(erro='Grupo não encontrado nesta obra.'), 404
+
+    totais = _totais_dos_itens(obra_id, [item.servico_id for item in grupo.itens])
+    if request.method == 'PUT':
+        try:
+            inicio, valor = _validar_previsao(request.get_json(silent=True), sum(totais.values()))
+        except ValueError as erro:
+            return jsonify(erro=str(erro)), 400
+    else:
+        inicio, valor = None, None
+    grupo.semana_inicio = inicio
+    grupo.valor_semanal_centavos = valor
+    resposta = _serializar_grupo(grupo, totais)
     db.session.commit()
     return jsonify(resposta)
