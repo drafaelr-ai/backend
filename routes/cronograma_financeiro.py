@@ -16,6 +16,7 @@ from models.obra import Obra
 from models.servico import Servico
 from services.auth_service import get_current_user, user_has_access_to_obra, user_tem_modulo
 from services.cronograma_financeiro_pdf import gerar_cronograma_financeiro_pdf
+from services.financeiro_service import calcular_totais_pagos_por_servico
 from services.planejamento_service import PlanejamentoValidationError, parse_iso_date
 from services.previsao_financeira_service import titulos_em_aberto
 
@@ -169,13 +170,21 @@ def _total_centavos(servico):
     return int(max(0, total.to_integral_value(rounding=ROUND_HALF_UP)))
 
 
-def _serializar(servico, plano):
-    return {
-        'id': servico.id,
-        'nome': servico.nome,
-        'total_centavos': _total_centavos(servico),
-        'previsao': _serializar_previsao(plano),
-    }
+def _valores_dos_servicos(obra_id, servicos):
+    servicos = list(servicos)
+    pagos = calcular_totais_pagos_por_servico(obra_id, [servico.id for servico in servicos])
+    valores = {}
+    for servico in servicos:
+        total = _total_centavos(servico)
+        pago = max(0, int((pagos.get(servico.id, Decimal(0)) * 100).to_integral_value(rounding=ROUND_HALF_UP)))
+        valores[servico.id] = {
+            'total_centavos': total, 'pago_centavos': pago, 'saldo_centavos': max(0, total - pago),
+        }
+    return valores
+
+
+def _serializar(servico, plano, valores):
+    return {'id': servico.id, 'nome': servico.nome, **valores, 'previsao': _serializar_previsao(plano)}
 
 
 def _serializar_previsao(plano):
@@ -193,7 +202,8 @@ def _serializar_grupo(grupo, totais):
         'id': grupo.id,
         'nome': grupo.nome,
         'servico_ids': ids,
-        'total_centavos': sum(totais[servico_id] for servico_id in ids),
+        **{campo: sum(totais[servico_id][campo] for servico_id in ids)
+           for campo in ('total_centavos', 'pago_centavos', 'saldo_centavos')},
         'previsao': _serializar_previsao(grupo),
     }
 
@@ -211,7 +221,7 @@ def _validar_previsao(dados, total):
 
     valor = dados.get('valor_semanal_centavos')
     if type(valor) is not int or not 0 < valor <= min(total, 2**53 - 1):
-        raise ValueError('O valor semanal deve ser positivo e caber no total a programar.')
+        raise ValueError('O valor semanal deve ser positivo e caber no saldo a programar.')
     semanas = (total + valor - 1) // valor
     if (semanas - 1) * 7 > (date.max - data_inicio).days:
         raise ValueError('A previsão ultrapassa o limite de datas. Aumente o valor semanal.')
@@ -221,7 +231,7 @@ def _validar_previsao(dados, total):
 def _totais_dos_itens(obra_id, ids):
     servicos = (Servico.query.filter(Servico.obra_id == obra_id, Servico.id.in_(ids))
                 .order_by(Servico.id).with_for_update().all())
-    return {servico.id: _total_centavos(servico) for servico in servicos}
+    return _valores_dos_servicos(obra_id, servicos)
 
 
 def _previsoes_da_obra(obra_id):
@@ -232,11 +242,11 @@ def _previsoes_da_obra(obra_id):
         .order_by(Servico.nome, Servico.id)
         .all()
     )
-    servicos = [_serializar(servico, plano) for servico, plano in linhas]
+    totais = _valores_dos_servicos(obra_id, (servico for servico, _ in linhas))
+    servicos = [_serializar(servico, plano, totais[servico.id]) for servico, plano in linhas]
     grupos = (CronogramaFinanceiroGrupo.query.filter_by(obra_id=obra_id)
               .options(selectinload(CronogramaFinanceiroGrupo.itens))
               .order_by(CronogramaFinanceiroGrupo.nome, CronogramaFinanceiroGrupo.id).all())
-    totais = {servico['id']: servico['total_centavos'] for servico in servicos}
     return servicos, [_serializar_grupo(grupo, totais) for grupo in grupos]
 
 
@@ -294,15 +304,16 @@ def alterar_previsao_semanal(obra_id, servico_id):
         if grupo and grupo.semana_inicio is not None:
             return jsonify(erro='Edite a previsão pelo grupo que já está programado.'), 409
 
+    valores = _valores_dos_servicos(obra_id, [servico])[servico.id]
     plano = db.session.get(CronogramaFinanceiroServico, servico_id)
     if request.method == 'DELETE':
         if plano is not None:
             db.session.delete(plano)
             db.session.commit()
-        return jsonify(_serializar(servico, None))
+        return jsonify(_serializar(servico, None, valores))
 
     try:
-        semana_inicio, valor = _validar_previsao(request.get_json(silent=True), _total_centavos(servico))
+        semana_inicio, valor = _validar_previsao(request.get_json(silent=True), valores['saldo_centavos'])
     except ValueError as erro:
         return jsonify(erro=str(erro)), 400
 
@@ -311,7 +322,7 @@ def alterar_previsao_semanal(obra_id, servico_id):
         db.session.add(plano)
     plano.semana_inicio = semana_inicio
     plano.valor_semanal_centavos = valor
-    resposta = _serializar(servico, plano)
+    resposta = _serializar(servico, plano, valores)
     db.session.commit()
     return jsonify(resposta)
 
@@ -377,7 +388,7 @@ def alterar_previsao_grupo(obra_id, grupo_id):
     totais = _totais_dos_itens(obra_id, [item.servico_id for item in grupo.itens])
     if request.method == 'PUT':
         try:
-            inicio, valor = _validar_previsao(request.get_json(silent=True), sum(totais.values()))
+            inicio, valor = _validar_previsao(request.get_json(silent=True), sum(item['saldo_centavos'] for item in totais.values()))
         except ValueError as erro:
             return jsonify(erro=str(erro)), 400
     else:

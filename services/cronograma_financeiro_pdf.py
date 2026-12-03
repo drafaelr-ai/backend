@@ -20,18 +20,18 @@ def _periodo_por_semana(servicos, grupos, de, ate):
     grupos_programados = [grupo for grupo in grupos if grupo['previsao']]
     ids_agrupados = {id_item for grupo in grupos_programados for id_item in grupo['servico_ids']}
     itens = grupos_programados + [servico for servico in servicos if servico['id'] not in ids_agrupados]
-    planos = [(item, date.fromisoformat(item['previsao']['semana_inicio']))
-              for item in itens if item['previsao'] and item['total_centavos'] > 0]
+    planos = [(item, date.fromisoformat(item['previsao']['semana_inicio']), saldo)
+              for item in itens if item['previsao']
+              if (saldo := item.get('saldo_centavos', item['total_centavos'])) > 0]
     if not planos:
         return []
 
-    primeira_data = min(inicio for _, inicio in planos)
+    primeira_data = min(inicio for _, inicio, _ in planos)
     primeira_semana = primeira_data - timedelta(days=primeira_data.weekday())
     semanas = defaultdict(list)
     total_linhas = 0
-    for item, inicio in planos:
+    for item, inicio, total in planos:
         semanal = item['previsao']['valor_semanal_centavos']
-        total = item['total_centavos']
         primeiro = max(0, ((de - inicio).days + 6) // 7)
         ultimo = min((total - 1) // semanal, (ate - inicio).days // 7)
         total_linhas += max(0, ultimo - primeiro + 1)

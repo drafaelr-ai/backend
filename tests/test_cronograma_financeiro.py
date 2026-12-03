@@ -7,7 +7,10 @@ from flask_jwt_extended import create_access_token
 from pypdf import PdfReader
 
 from extensions import db, jwt
-from models import Boleto, Lancamento, Obra, PagamentoFuturo, PagamentoParcelado, ParcelaIndividual, Servico, User
+from models import (
+    Boleto, Lancamento, Obra, OrcamentoEngEtapa, OrcamentoEngItem, PagamentoFuturo,
+    PagamentoParcelado, PagamentoServico, ParcelaIndividual, Servico, User,
+)
 from routes.cronograma_financeiro import cronograma_financeiro_bp
 
 
@@ -31,6 +34,7 @@ class CronogramaFinanceiroTest(unittest.TestCase):
                     'cronograma_financeiro_grupo', 'cronograma_financeiro_grupo_item',
                     'cronograma_financeiro_titulo', 'lancamento', 'boleto', 'pagamento_futuro',
                     'pagamento_parcelado_v2', 'parcela_individual',
+                    'pagamento_servico', 'orcamento_eng_etapa', 'orcamento_eng_item',
                 )
             ])
             obra = Obra(nome='Obra A')
@@ -165,6 +169,55 @@ class CronogramaFinanceiroTest(unittest.TestCase):
                                      json={'alteracoes': [{'id': id_sem_data, 'incluido': False}]})
         self.assertEqual(retirado.status_code, 200)
         self.assertFalse(any(item['incluido'] for item in retirado.get_json()['lancamentos']))
+
+    def test_previsao_da_obra_usa_saldo_dos_itens_apos_pagamentos_alocados(self):
+        dia = date(2026, 12, 3)
+        plano = {'semana_inicio': dia.isoformat(), 'valor_semanal_centavos': 90000}
+        self.assertEqual(self.client.put(self.servico, headers=self.headers, json=plano).status_code, 200)
+        with self.app.app_context():
+            etapa = OrcamentoEngEtapa(obra_id=self.obra_id, codigo='01', nome='Acabamento')
+            outro = Servico(obra_id=self.obra_id, nome='Outro serviço', valor_global_material=18)
+            db.session.add_all([etapa, outro])
+            db.session.flush()
+            item = OrcamentoEngItem(etapa_id=etapa.id, descricao='Pintura', unidade='un', servico_id=self.servico_id)
+            db.session.add(item)
+            db.session.flush()
+            pagamento = PagamentoParcelado(obra_id=self.obra_id, orcamento_item_id=item.id, descricao='Pintor',
+                                            numero_parcelas=1, valor_total=50.07, valor_parcela=50.07,
+                                            data_primeira_parcela=dia, status='Concluído')
+            db.session.add(pagamento)
+            db.session.flush()
+            db.session.add_all([
+                PagamentoServico(servico_id=self.servico_id, data=dia, valor_total=100, valor_pago=100,
+                                  tipo_pagamento='material'),
+                Lancamento(obra_id=self.obra_id, orcamento_item_id=item.id, servico_id=outro.id, data=dia,
+                           tipo='Material', descricao='Compra vinculada ao item', valor_total=400, valor_pago=80.08),
+                ParcelaIndividual(pagamento_parcelado_id=pagamento.id, numero_parcela=1, data_vencimento=dia,
+                                  valor_parcela=50.07, status='Pago'),
+                Lancamento(obra_id=self.obra_id, orcamento_item_id=item.id, data=dia, tipo='Material',
+                           descricao='Pintor (Parcela 1/1)', valor_total=50.07, valor_pago=50.07, status='Pago'),
+                PagamentoFuturo(obra_id=self.obra_id, orcamento_item_id=item.id, descricao='Material adiantado',
+                                data_vencimento=dia, valor=30, status='Pago'),
+                Boleto(obra_id=self.obra_id, vinculado_servico_id=outro.id, data_vencimento=dia, valor=20, status='Pago'),
+                Boleto(obra_id=self.obra_id, orcamento_item_id=item.id, data_vencimento=dia, valor=70, status='Pendente'),
+            ])
+            outro_id = outro.id
+            db.session.commit()
+
+        itens = {item['id']: item for item in self.client.get(self.rota, headers=self.headers).get_json()['servicos']}
+        self.assertEqual(itens[self.servico_id]['total_centavos'], 100015)
+        self.assertEqual(itens[self.servico_id]['pago_centavos'], 26015)
+        self.assertEqual(itens[self.servico_id]['saldo_centavos'], 74000)
+        self.assertEqual(itens[outro_id]['saldo_centavos'], 0)
+        self.assertEqual(self.client.put(self.servico, headers=self.headers, json=plano).status_code, 400)
+        pdf = self.client.get(f'{self.rota}/pdf?de=2026-12-03&ate=2026-12-10', headers=self.headers)
+        texto = PdfReader(BytesIO(pdf.data)).pages[0].extract_text()
+        self.assertIn('Total previsto no período: R$ 740,00', texto)
+        self.assertNotIn('Semana 2', texto)
+        grupo = self.client.post(f'{self.rota}/grupos', headers=self.headers, json={
+            'nome': 'Acabamento', 'servico_ids': [self.servico_id, outro_id],
+        }).get_json()
+        self.assertEqual(grupo['saldo_centavos'], 74000)
 
     def test_valida_datas_e_valores(self):
         for valor in (True, 0, -1, 300.5, 100016):

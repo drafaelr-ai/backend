@@ -71,7 +71,7 @@ def titulos_em_aberto(obras):
                   pagamento.obra_id, pagamento.fornecedor, parcela.codigo_barras)
 
     futuros = PagamentoFuturo.query.filter(
-        PagamentoFuturo.obra_id.in_(obras), PagamentoFuturo.status.in_(['Previsto', 'Vencido']),
+        PagamentoFuturo.obra_id.in_(obras), PagamentoFuturo.status.in_(['Previsto', 'Pendente', 'Vencido']),
     )
     for futuro in futuros:
         adicionar('pagamento_futuro', futuro, _centavos(futuro.valor), futuro.descricao,
