@@ -1587,6 +1587,34 @@ def run_auto_migration():
             ALTER TABLE cronograma_financeiro_titulo ENABLE ROW LEVEL SECURITY;
             REVOKE ALL ON TABLE cronograma_financeiro_titulo
                 FROM PUBLIC, anon, authenticated, service_role;
+
+            DO $cronograma_manual$
+            BEGIN
+                IF to_regclass('public.cronograma_financeiro_desembolso') IS NULL THEN
+                    CREATE TABLE cronograma_financeiro_desembolso (
+                        id SERIAL PRIMARY KEY,
+                        servico_id INTEGER REFERENCES servico(id) ON DELETE CASCADE,
+                        grupo_id INTEGER REFERENCES cronograma_financeiro_grupo(id) ON DELETE CASCADE,
+                        data DATE NOT NULL,
+                        valor_centavos BIGINT NOT NULL,
+                        CONSTRAINT ck_cronograma_desembolso_item CHECK ((servico_id IS NULL) <> (grupo_id IS NULL)),
+                        CONSTRAINT ck_cronograma_desembolso_valor CHECK (valor_centavos > 0),
+                        CONSTRAINT uq_cronograma_desembolso_servico_data UNIQUE (servico_id, data),
+                        CONSTRAINT uq_cronograma_desembolso_grupo_data UNIQUE (grupo_id, data)
+                    );
+                    INSERT INTO cronograma_financeiro_desembolso (servico_id, data, valor_centavos)
+                    SELECT servico_id, semana_inicio, valor_semanal_centavos FROM cronograma_financeiro_servico;
+                    INSERT INTO cronograma_financeiro_desembolso (grupo_id, data, valor_centavos)
+                    SELECT id, semana_inicio, valor_semanal_centavos FROM cronograma_financeiro_grupo
+                    WHERE semana_inicio IS NOT NULL;
+                END IF;
+            END
+            $cronograma_manual$;
+            ALTER TABLE cronograma_financeiro_desembolso ENABLE ROW LEVEL SECURITY;
+            REVOKE ALL ON TABLE cronograma_financeiro_desembolso
+                FROM PUBLIC, anon, authenticated, service_role;
+            REVOKE ALL ON SEQUENCE cronograma_financeiro_desembolso_id_seq
+                FROM PUBLIC, anon, authenticated, service_role;
         """)
 
         # =================================================================

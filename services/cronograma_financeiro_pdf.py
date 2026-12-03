@@ -16,38 +16,24 @@ from utils import formatar_real
 LIMITE_LINHAS_PDF = 10000
 
 
-def _periodo_por_semana(servicos, grupos, de, ate):
-    grupos_programados = [grupo for grupo in grupos if grupo['previsao']]
-    ids_agrupados = {id_item for grupo in grupos_programados for id_item in grupo['servico_ids']}
-    itens = grupos_programados + [servico for servico in servicos if servico['id'] not in ids_agrupados]
-    planos = [(item, date.fromisoformat(item['previsao']['semana_inicio']), saldo)
-              for item in itens if item['previsao']
-              if (saldo := item.get('saldo_centavos', item['total_centavos'])) > 0]
-    if not planos:
-        return []
-
-    primeira_data = min(inicio for _, inicio, _ in planos)
-    primeira_semana = primeira_data - timedelta(days=primeira_data.weekday())
+def _periodo_por_semana(desembolsos, de, ate):
     semanas = defaultdict(list)
     total_linhas = 0
-    for item, inicio, total in planos:
-        semanal = item['previsao']['valor_semanal_centavos']
-        primeiro = max(0, ((de - inicio).days + 6) // 7)
-        ultimo = min((total - 1) // semanal, (ate - inicio).days // 7)
-        total_linhas += max(0, ultimo - primeiro + 1)
-        if total_linhas > LIMITE_LINHAS_PDF:
-            raise ValueError('O período tem desembolsos demais para um PDF. Selecione um intervalo menor.')
-        for indice in range(primeiro, ultimo + 1):
-            dia = inicio + timedelta(weeks=indice)
-            segunda = dia - timedelta(days=dia.weekday())
-            semanas[segunda].append((dia, item['nome'], min(semanal, total - indice * semanal)))
-
-    return [(((segunda - primeira_semana).days // 7) + 1, segunda, sorted(itens))
-            for segunda, itens in sorted(semanas.items())]
+    for item in desembolsos:
+        dia = date.fromisoformat(item['data'])
+        segunda = dia - timedelta(days=dia.weekday())
+        linhas = semanas[segunda]
+        if de <= dia <= ate:
+            total_linhas += 1
+            if total_linhas > LIMITE_LINHAS_PDF:
+                raise ValueError('O período tem desembolsos demais para um PDF. Selecione um intervalo menor.')
+            linhas.append((dia, item['nome'], item['valor_centavos']))
+    return [(numero, segunda, sorted(linhas))
+            for numero, (segunda, linhas) in enumerate(sorted(semanas.items()), 1) if linhas]
 
 
-def gerar_cronograma_financeiro_pdf(nome_obra, servicos, grupos, de, ate, coluna_item='Serviço ou grupo'):
-    semanas = _periodo_por_semana(servicos, grupos, de, ate)
+def gerar_cronograma_financeiro_pdf(nome_obra, desembolsos, de, ate, coluna_item='Serviço ou grupo'):
+    semanas = _periodo_por_semana(desembolsos, de, ate)
     total = sum(valor for _, _, itens in semanas for _, _, valor in itens)
     buffer = BytesIO()
     doc = SimpleDocTemplate(

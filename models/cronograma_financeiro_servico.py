@@ -49,3 +49,19 @@ class CronogramaFinanceiroTitulo(db.Model):
     obra_id = db.Column(db.Integer, db.ForeignKey('obra.id', ondelete='CASCADE'), nullable=False, index=True)
     # Quando vazia, a previsão acompanha o vencimento da origem.
     data_prevista = db.Column(db.Date, nullable=True)
+
+
+class CronogramaFinanceiroDesembolso(db.Model):
+    __tablename__ = 'cronograma_financeiro_desembolso'
+    __table_args__ = (
+        db.CheckConstraint('(servico_id IS NULL) <> (grupo_id IS NULL)', name='ck_cronograma_desembolso_item'),
+        db.CheckConstraint('valor_centavos > 0', name='ck_cronograma_desembolso_valor'),
+        db.UniqueConstraint('servico_id', 'data', name='uq_cronograma_desembolso_servico_data'),
+        db.UniqueConstraint('grupo_id', 'data', name='uq_cronograma_desembolso_grupo_data'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    servico_id = db.Column(db.Integer, db.ForeignKey('servico.id', ondelete='CASCADE'))
+    grupo_id = db.Column(db.Integer, db.ForeignKey('cronograma_financeiro_grupo.id', ondelete='CASCADE'))
+    data = db.Column(db.Date, nullable=False)
+    valor_centavos = db.Column(db.BigInteger, nullable=False)

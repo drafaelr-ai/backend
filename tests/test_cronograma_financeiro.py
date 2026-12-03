@@ -32,7 +32,7 @@ class CronogramaFinanceiroTest(unittest.TestCase):
                 db.metadata.tables[nome] for nome in (
                     'obra', 'servico', 'user', 'user_obra_association', 'cronograma_financeiro_servico',
                     'cronograma_financeiro_grupo', 'cronograma_financeiro_grupo_item',
-                    'cronograma_financeiro_titulo', 'lancamento', 'boleto', 'pagamento_futuro',
+                    'cronograma_financeiro_titulo', 'cronograma_financeiro_desembolso', 'lancamento', 'boleto', 'pagamento_futuro',
                     'pagamento_parcelado_v2', 'parcela_individual',
                     'pagamento_servico', 'orcamento_eng_etapa', 'orcamento_eng_item',
                 )
@@ -98,6 +98,18 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         self.assertEqual(self.client.delete(self.servico_externo, headers=self.headers).status_code, 404)
         self.assertEqual(self.client.get(f'{self.rota}/pdf', headers=self.headers_sem_modulo).status_code, 403)
         self.assertEqual(self.client.get(f'{self.outra_rota}/pdf', headers=self.headers).status_code, 403)
+        rota_desembolsos = f'{self.rota}/desembolsos'
+        desembolso = {'tipo': 'servico', 'data': '2026-12-03', 'valor_centavos': 10000}
+        externo = self.client.post(rota_desembolsos, headers=self.headers,
+                                  json={**desembolso, 'item_id': self.externo_id})
+        self.assertEqual(externo.status_code, 404)
+        criado = self.client.post(rota_desembolsos, headers=self.headers,
+                                 json={**desembolso, 'item_id': self.servico_id})
+        identificador = criado.get_json()['servicos'][0]['desembolsos'][0]['id']
+        self.assertEqual(self.client.delete(f'{rota_desembolsos}/{identificador}',
+                                            headers=self.headers_sem_modulo).status_code, 403)
+        self.assertEqual(self.client.delete(f'{self.outra_rota}/desembolsos/{identificador}',
+                                            headers=self.headers).status_code, 403)
 
     def test_planejamento_dos_lancamentos_em_aberto(self):
         rota = '/previsao-financeira/lancamentos'
@@ -229,7 +241,7 @@ class CronogramaFinanceiroTest(unittest.TestCase):
                 'semana_inicio': '2026-12-03', 'valor_semanal_centavos': valor,
             })
             self.assertEqual(resposta.status_code, 400)
-        for inicio in ('2026-02-30', '9999-12-31'):
+        for inicio in ('2026-02-30', '10000-01-01'):
             resposta = self.client.put(self.servico, headers=self.headers, json={
                 'semana_inicio': inicio, 'valor_semanal_centavos': 30000,
             })
@@ -266,7 +278,7 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         salvo = self.client.put(f'{rota_grupo}/previsao', json=previsao, headers=self.headers)
         self.assertEqual(salvo.status_code, 200)
         self.assertEqual(salvo.get_json()['previsao']['semana_inicio'], '2026-12-03')
-        self.assertEqual(self.client.put(self.servico, json=previsao, headers=self.headers).status_code, 409)
+        self.assertEqual(salvo.get_json()['residual_centavos'], 50015)
         atuais = self.client.get(self.rota, headers=self.headers).get_json()
         self.assertEqual(atuais['grupos'][0], salvo.get_json())
         self.assertEqual(next(s for s in atuais['servicos'] if s['id'] == self.servico_id)['previsao'],
@@ -274,7 +286,7 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         pdf = self.client.get(f'{self.rota}/pdf?de=2026-12-03&ate=2026-12-03', headers=self.headers)
         texto = PdfReader(BytesIO(pdf.data)).pages[0].extract_text()
         self.assertIn('Pintura e materiais', texto)
-        self.assertIn('Total previsto no período: R$ 400,00', texto)
+        self.assertIn('Total previsto no período: R$ 800,00', texto)
         self.assertEqual(self.client.delete(rota_grupo, headers=self.headers).status_code, 204)
         atuais = self.client.get(self.rota, headers=self.headers).get_json()
         self.assertEqual(atuais['grupos'], [])
@@ -282,21 +294,37 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         self.assertEqual(self.client.post(rota_grupos, json=dados, headers=self.headers).status_code, 201)
 
     def test_pdf_respeita_dias_e_conserva_a_numeracao_da_semana(self):
-        dados = {'semana_inicio': '2026-12-03', 'valor_semanal_centavos': 30000}
-        self.assertEqual(self.client.put(self.servico, json=dados, headers=self.headers).status_code, 200)
+        manual = f'{self.rota}/desembolsos'
+        dados = {'tipo': 'servico', 'item_id': self.servico_id, 'data': '2026-12-03', 'valor_centavos': 30000}
+        self.assertEqual(self.client.post(manual, json=dados, headers=self.headers).status_code, 201)
         rota = f'{self.rota}/pdf'
+        sem_previsao = self.client.get(f'{rota}?de=2026-12-07&ate=2026-12-20', headers=self.headers)
+        self.assertIn('Sem desembolsos', PdfReader(BytesIO(sem_previsao.data)).pages[0].extract_text())
+        self.assertEqual(self.client.post(manual, json=dados, headers=self.headers).status_code, 400)
+        dados.update(data='2026-12-17', valor_centavos=70016)
+        self.assertEqual(self.client.post(manual, json=dados, headers=self.headers).status_code, 400)
+        dados['valor_centavos'] = 30000
+        segundo = self.client.post(manual, json=dados, headers=self.headers)
+        self.assertEqual(segundo.status_code, 201)
+        item = segundo.get_json()['servicos'][0]
+        self.assertEqual(item['residual_centavos'], 40015)
+        self.assertEqual([linha['data'] for linha in item['desembolsos']], ['2026-12-03', '2026-12-17'])
         self.assertEqual(self.client.get(f'{rota}?de=2026-12-17&ate=2026-12-10', headers=self.headers).status_code, 400)
-        parcial = self.client.get(f'{rota}?de=2026-12-10&ate=2026-12-10', headers=self.headers)
+        parcial = self.client.get(f'{rota}?de=2026-12-17&ate=2026-12-17', headers=self.headers)
         self.assertEqual(parcial.status_code, 200)
         self.assertEqual(parcial.mimetype, 'application/pdf')
         texto = PdfReader(BytesIO(parcial.data)).pages[0].extract_text()
         self.assertIn('Semana 2', texto)
         self.assertIn('Total previsto no período: R$ 300,00', texto)
-        self.assertIn('10/12/2026', texto)
+        self.assertIn('17/12/2026', texto)
         self.assertNotIn('03/12/2026', texto)
-        self.assertNotIn('17/12/2026', texto)
-        sem_desembolso = self.client.get(f'{rota}?de=2026-12-07&ate=2026-12-09', headers=self.headers)
-        self.assertIn('Sem desembolsos', PdfReader(BytesIO(sem_desembolso.data)).pages[0].extract_text())
+        self.assertNotIn('10/12/2026', texto)
+        detalhe = f"{manual}/{item['desembolsos'][1]['id']}"
+        alterado = self.client.put(detalhe, json={'data': '2026-12-21', 'valor_centavos': 12500}, headers=self.headers)
+        self.assertEqual(alterado.status_code, 200)
+        self.assertEqual(alterado.get_json()['servicos'][0]['residual_centavos'], 57515)
+        removido = self.client.delete(detalhe, headers=self.headers)
+        self.assertEqual(removido.get_json()['servicos'][0]['residual_centavos'], 70015)
 
 
 if __name__ == '__main__':
