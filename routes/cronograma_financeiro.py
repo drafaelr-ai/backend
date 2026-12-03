@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 from flask_jwt_extended import jwt_required
 from sqlalchemy.orm import selectinload
 
@@ -14,7 +14,8 @@ from models.cronograma_financeiro_servico import (
 from models.obra import Obra
 from models.servico import Servico
 from services.auth_service import get_current_user, user_has_access_to_obra, user_tem_modulo
-from services.planejamento_service import PlanejamentoValidationError, start_of_week
+from services.cronograma_financeiro_pdf import gerar_cronograma_financeiro_pdf
+from services.planejamento_service import PlanejamentoValidationError, parse_iso_date
 
 
 cronograma_financeiro_bp = Blueprint('cronograma_financeiro', __name__)
@@ -73,12 +74,12 @@ def _serializar_grupo(grupo, totais):
 
 def _validar_previsao(dados, total):
     if not isinstance(dados, dict):
-        raise ValueError('Informe a semana de início e o valor semanal.')
+        raise ValueError('Informe a data de início e o valor semanal.')
     inicio = dados.get('semana_inicio')
     if not isinstance(inicio, str) or not inicio:
-        raise ValueError('Informe a semana de início.')
+        raise ValueError('Informe a data de início.')
     try:
-        semana_inicio = start_of_week(inicio)
+        data_inicio = parse_iso_date(inicio, 'Início da previsão', required=True)
     except PlanejamentoValidationError as erro:
         raise ValueError('Informe uma data válida para o início.') from erro
 
@@ -86,9 +87,9 @@ def _validar_previsao(dados, total):
     if type(valor) is not int or not 0 < valor <= min(total, 2**53 - 1):
         raise ValueError('O valor semanal deve ser positivo e caber no total a programar.')
     semanas = (total + valor - 1) // valor
-    if (semanas - 1) * 7 + 6 > (date.max - semana_inicio).days:
+    if (semanas - 1) * 7 > (date.max - data_inicio).days:
         raise ValueError('A previsão ultrapassa o limite de datas. Aumente o valor semanal.')
-    return semana_inicio, valor
+    return data_inicio, valor
 
 
 def _totais_dos_itens(obra_id, ids):
@@ -97,11 +98,7 @@ def _totais_dos_itens(obra_id, ids):
     return {servico.id: _total_centavos(servico) for servico in servicos}
 
 
-@cronograma_financeiro_bp.get(CRONOGRAMA_URL)
-@jwt_required()
-def listar_previsao_semanal(obra_id):
-    if erro := _acesso_obra(obra_id):
-        return erro
+def _previsoes_da_obra(obra_id):
     linhas = (
         db.session.query(Servico, CronogramaFinanceiroServico)
         .outerjoin(CronogramaFinanceiroServico, CronogramaFinanceiroServico.servico_id == Servico.id)
@@ -114,7 +111,41 @@ def listar_previsao_semanal(obra_id):
               .options(selectinload(CronogramaFinanceiroGrupo.itens))
               .order_by(CronogramaFinanceiroGrupo.nome, CronogramaFinanceiroGrupo.id).all())
     totais = {servico['id']: servico['total_centavos'] for servico in servicos}
-    return jsonify(servicos=servicos, grupos=[_serializar_grupo(grupo, totais) for grupo in grupos])
+    return servicos, [_serializar_grupo(grupo, totais) for grupo in grupos]
+
+
+@cronograma_financeiro_bp.get(CRONOGRAMA_URL)
+@jwt_required()
+def listar_previsao_semanal(obra_id):
+    if erro := _acesso_obra(obra_id):
+        return erro
+    servicos, grupos = _previsoes_da_obra(obra_id)
+    return jsonify(servicos=servicos, grupos=grupos)
+
+
+@cronograma_financeiro_bp.get(f'{CRONOGRAMA_URL}/pdf')
+@jwt_required()
+def exportar_previsao_semanal(obra_id):
+    if erro := _acesso_obra(obra_id):
+        return erro
+    try:
+        de = parse_iso_date(request.args.get('de'), 'Data inicial', required=True)
+        ate = parse_iso_date(request.args.get('ate'), 'Data final', required=True)
+        if de > ate:
+            return jsonify(erro='A data final deve ser igual ou posterior à data inicial.'), 400
+
+        servicos, grupos = _previsoes_da_obra(obra_id)
+        nome = db.session.get(Obra, obra_id).nome
+        pdf = gerar_cronograma_financeiro_pdf(nome, servicos, grupos, de, ate)
+    except ValueError as erro:
+        return jsonify(erro=str(erro)), 400
+
+    resposta = send_file(
+        pdf, mimetype='application/pdf', as_attachment=True,
+        download_name=f'cronograma-financeiro-{obra_id}-{de}-{ate}.pdf', max_age=0,
+    )
+    resposta.cache_control.no_store = True
+    return resposta
 
 
 @cronograma_financeiro_bp.route(f'{CRONOGRAMA_URL}/servicos/<int:servico_id>', methods=['PUT', 'DELETE'])

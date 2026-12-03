@@ -1,7 +1,9 @@
 import unittest
+from io import BytesIO
 
 from flask import Flask
 from flask_jwt_extended import create_access_token
+from pypdf import PdfReader
 
 from extensions import db, jwt
 from models import Obra, Servico, User
@@ -66,10 +68,11 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         for _ in range(2):
             response = self.client.put(self.servico, json=payload, headers=self.headers)
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.get_json()['previsao']['semana_inicio'], '2026-11-30')
+            self.assertEqual(response.get_json()['previsao']['semana_inicio'], '2026-12-03')
         payload['valor_semanal_centavos'] = 12000
         self.assertEqual(self.client.put(self.servico, json=payload, headers=self.headers).status_code, 200)
         servido = self.client.get(self.rota, headers=self.headers).get_json()['servicos'][0]
+        self.assertEqual(servido['previsao']['semana_inicio'], '2026-12-03')
         self.assertEqual(servido['previsao']['valor_semanal_centavos'], 12000)
         self.assertEqual(servido['total_centavos'], 100015)
         resposta = self.client.delete(self.servico, headers=self.headers)
@@ -85,6 +88,8 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         payload = {'semana_inicio': '2026-12-03', 'valor_semanal_centavos': 30000}
         self.assertEqual(self.client.put(self.servico_externo, json=payload, headers=self.headers).status_code, 404)
         self.assertEqual(self.client.delete(self.servico_externo, headers=self.headers).status_code, 404)
+        self.assertEqual(self.client.get(f'{self.rota}/pdf', headers=self.headers_sem_modulo).status_code, 403)
+        self.assertEqual(self.client.get(f'{self.outra_rota}/pdf', headers=self.headers).status_code, 403)
 
     def test_valida_datas_e_valores(self):
         for valor in (True, 0, -1, 300.5, 100016):
@@ -128,17 +133,38 @@ class CronogramaFinanceiroTest(unittest.TestCase):
         self.assertEqual(novo.get_json()['total_centavos'], 130015)
         salvo = self.client.put(f'{rota_grupo}/previsao', json=previsao, headers=self.headers)
         self.assertEqual(salvo.status_code, 200)
-        self.assertEqual(salvo.get_json()['previsao']['semana_inicio'], '2026-11-30')
+        self.assertEqual(salvo.get_json()['previsao']['semana_inicio'], '2026-12-03')
         self.assertEqual(self.client.put(self.servico, json=previsao, headers=self.headers).status_code, 409)
         atuais = self.client.get(self.rota, headers=self.headers).get_json()
         self.assertEqual(atuais['grupos'][0], salvo.get_json())
         self.assertEqual(next(s for s in atuais['servicos'] if s['id'] == self.servico_id)['previsao'],
                          salvo.get_json()['previsao'])
+        pdf = self.client.get(f'{self.rota}/pdf?de=2026-12-03&ate=2026-12-03', headers=self.headers)
+        texto = PdfReader(BytesIO(pdf.data)).pages[0].extract_text()
+        self.assertIn('Pintura e materiais', texto)
+        self.assertIn('Total previsto no período: R$ 400,00', texto)
         self.assertEqual(self.client.delete(rota_grupo, headers=self.headers).status_code, 204)
         atuais = self.client.get(self.rota, headers=self.headers).get_json()
         self.assertEqual(atuais['grupos'], [])
         self.assertTrue(next(s for s in atuais['servicos'] if s['id'] == self.servico_id)['previsao'])
         self.assertEqual(self.client.post(rota_grupos, json=dados, headers=self.headers).status_code, 201)
+
+    def test_pdf_respeita_dias_e_conserva_a_numeracao_da_semana(self):
+        dados = {'semana_inicio': '2026-12-03', 'valor_semanal_centavos': 30000}
+        self.assertEqual(self.client.put(self.servico, json=dados, headers=self.headers).status_code, 200)
+        rota = f'{self.rota}/pdf'
+        self.assertEqual(self.client.get(f'{rota}?de=2026-12-17&ate=2026-12-10', headers=self.headers).status_code, 400)
+        parcial = self.client.get(f'{rota}?de=2026-12-10&ate=2026-12-10', headers=self.headers)
+        self.assertEqual(parcial.status_code, 200)
+        self.assertEqual(parcial.mimetype, 'application/pdf')
+        texto = PdfReader(BytesIO(parcial.data)).pages[0].extract_text()
+        self.assertIn('Semana 2', texto)
+        self.assertIn('Total previsto no período: R$ 300,00', texto)
+        self.assertIn('10/12/2026', texto)
+        self.assertNotIn('03/12/2026', texto)
+        self.assertNotIn('17/12/2026', texto)
+        sem_desembolso = self.client.get(f'{rota}?de=2026-12-07&ate=2026-12-09', headers=self.headers)
+        self.assertIn('Sem desembolsos', PdfReader(BytesIO(sem_desembolso.data)).pages[0].extract_text())
 
 
 if __name__ == '__main__':
