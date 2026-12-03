@@ -39,3 +39,13 @@ class CronogramaFinanceiroGrupoItem(db.Model):
     grupo_id = db.Column(
         db.Integer, db.ForeignKey('cronograma_financeiro_grupo.id', ondelete='CASCADE'), nullable=False, index=True,
     )
+
+
+class CronogramaFinanceiroTitulo(db.Model):
+    __tablename__ = 'cronograma_financeiro_titulo'
+
+    tipo = db.Column(db.String(24), primary_key=True)
+    titulo_id = db.Column(db.Integer, primary_key=True)
+    obra_id = db.Column(db.Integer, db.ForeignKey('obra.id', ondelete='CASCADE'), nullable=False, index=True)
+    # Quando vazia, a previsão acompanha o vencimento da origem.
+    data_prevista = db.Column(db.Date, nullable=True)

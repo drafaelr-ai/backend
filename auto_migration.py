@@ -1574,6 +1574,19 @@ def run_auto_migration():
                 FROM PUBLIC, anon, authenticated, service_role;
             REVOKE ALL ON SEQUENCE cronograma_financeiro_grupo_id_seq
                 FROM PUBLIC, anon, authenticated, service_role;
+
+            CREATE TABLE IF NOT EXISTS cronograma_financeiro_titulo (
+                tipo VARCHAR(24) NOT NULL,
+                titulo_id INTEGER NOT NULL,
+                obra_id INTEGER NOT NULL REFERENCES obra(id) ON DELETE CASCADE,
+                data_prevista DATE,
+                PRIMARY KEY (tipo, titulo_id)
+            );
+            CREATE INDEX IF NOT EXISTS ix_cronograma_financeiro_titulo_obra_id
+                ON cronograma_financeiro_titulo (obra_id);
+            ALTER TABLE cronograma_financeiro_titulo ENABLE ROW LEVEL SECURITY;
+            REVOKE ALL ON TABLE cronograma_financeiro_titulo
+                FROM PUBLIC, anon, authenticated, service_role;
         """)
 
         # =================================================================

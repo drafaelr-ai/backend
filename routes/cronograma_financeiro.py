@@ -10,16 +10,142 @@ from models.cronograma_financeiro_servico import (
     CronogramaFinanceiroGrupo,
     CronogramaFinanceiroGrupoItem,
     CronogramaFinanceiroServico,
+    CronogramaFinanceiroTitulo,
 )
 from models.obra import Obra
 from models.servico import Servico
 from services.auth_service import get_current_user, user_has_access_to_obra, user_tem_modulo
 from services.cronograma_financeiro_pdf import gerar_cronograma_financeiro_pdf
 from services.planejamento_service import PlanejamentoValidationError, parse_iso_date
+from services.previsao_financeira_service import titulos_em_aberto
 
 
 cronograma_financeiro_bp = Blueprint('cronograma_financeiro', __name__)
 CRONOGRAMA_URL = '/obras/<int:obra_id>/cronograma-financeiro/semanal'
+LANCAMENTOS_URL = '/previsao-financeira/lancamentos'
+
+
+def _obras_disponiveis():
+    user = get_current_user()
+    if not user:
+        return {}, (jsonify(erro='Usuário não encontrado.'), 401)
+    if not user_tem_modulo(user, 'obras'):
+        return {}, (jsonify(erro='Acesso negado à previsão financeira.'), 403)
+
+    consulta = db.session.query(Obra.id, Obra.nome)
+    if user.role not in ('master', 'administrador'):
+        consulta = consulta.filter(Obra.id.in_([obra.id for obra in user.obras_permitidas]))
+    filtro = request.args.get('obra_id')
+    if filtro is not None:
+        if not filtro.isascii() or not filtro.isdecimal() or len(filtro) > 10 or not 0 < int(filtro) <= 2**31 - 1:
+            return {}, (jsonify(erro='Informe uma obra válida.'), 400)
+        obra_id = int(filtro)
+        if not user_has_access_to_obra(user, obra_id):
+            return {}, (jsonify(erro='Acesso negado para esta obra.'), 403)
+        consulta = consulta.filter(Obra.id == obra_id)
+    obras = dict(consulta.all())
+    if filtro is not None and not obras:
+        return {}, (jsonify(erro='Obra não encontrada.'), 404)
+    return obras, None
+
+
+@cronograma_financeiro_bp.get(LANCAMENTOS_URL)
+@jwt_required()
+def listar_lancamentos_da_previsao():
+    obras, erro = _obras_disponiveis()
+    if erro:
+        return erro
+    return _responder_lancamentos(obras)
+
+
+def _responder_lancamentos(obras):
+    resposta = jsonify(lancamentos=titulos_em_aberto(obras))
+    resposta.cache_control.no_store = True
+    return resposta
+
+
+@cronograma_financeiro_bp.patch(LANCAMENTOS_URL)
+@jwt_required()
+def programar_lancamentos_da_previsao():
+    obras, erro = _obras_disponiveis()
+    if erro:
+        return erro
+    dados = request.get_json(silent=True)
+    alteracoes = dados.get('alteracoes') if isinstance(dados, dict) else None
+    if not isinstance(alteracoes, list) or not alteracoes:
+        return jsonify(erro='Selecione os lançamentos para atualizar.'), 400
+
+    # O lote atualiza apenas a previsão, em uma transação serializada por obra.
+    db.session.query(Obra.id).filter(Obra.id.in_(obras)).order_by(Obra.id).with_for_update().all()
+    atuais = {titulo['id']: titulo for titulo in titulos_em_aberto(obras)}
+    novos_planos = {}
+    try:
+        for alteracao in alteracoes:
+            if not isinstance(alteracao, dict) or not isinstance(alteracao.get('id'), str):
+                raise ValueError('Identificação de lançamento inválida.')
+            identificador = alteracao['id']
+            titulo = atuais.get(identificador)
+            if titulo is None:
+                return jsonify(erro='Um lançamento deixou de estar disponível. Atualize a lista e tente novamente.'), 409
+            incluido = alteracao.get('incluido')
+            if type(incluido) is not bool or identificador in novos_planos:
+                raise ValueError('Seleção de lançamentos inválida.')
+            data_prevista = None
+            if incluido:
+                data_prevista = parse_iso_date(
+                    alteracao.get('data_prevista'), 'Data prevista', required=not titulo['data_vencimento'],
+                )
+            novos_planos[identificador] = (incluido, data_prevista)
+    except ValueError as erro:
+        return jsonify(erro=str(erro)), 400
+
+    for identificador, (incluido, data_prevista) in novos_planos.items():
+        titulo = atuais[identificador]
+        chave = (titulo['tipo'], titulo['titulo_id'])
+        plano = db.session.get(CronogramaFinanceiroTitulo, chave)
+        if incluido:
+            if plano is None:
+                plano = CronogramaFinanceiroTitulo(tipo=chave[0], titulo_id=chave[1])
+                db.session.add(plano)
+            plano.obra_id = titulo['obra_id']
+            plano.data_prevista = data_prevista
+        elif plano and plano.obra_id == titulo['obra_id']:
+            db.session.delete(plano)
+
+    db.session.commit()
+    return _responder_lancamentos(obras)
+
+
+@cronograma_financeiro_bp.get(f'{LANCAMENTOS_URL}/pdf')
+@jwt_required()
+def exportar_lancamentos_da_previsao():
+    obras, erro = _obras_disponiveis()
+    if erro:
+        return erro
+    try:
+        de = parse_iso_date(request.args.get('de'), 'Data inicial', required=True)
+        ate = parse_iso_date(request.args.get('ate'), 'Data final', required=True)
+        if de > ate:
+            return jsonify(erro='A data final deve ser igual ou posterior à data inicial.'), 400
+        titulos = [
+            {
+                'id': titulo['id'],
+                'nome': f"{titulo['nome']} · {titulo['obra_nome']}" if len(obras) > 1 else titulo['nome'],
+                'total_centavos': titulo['total_centavos'],
+                'previsao': {
+                    'semana_inicio': titulo['data_prevista'],
+                    'valor_semanal_centavos': titulo['total_centavos'],
+                },
+            }
+            for titulo in titulos_em_aberto(obras) if titulo['incluido'] and titulo['data_prevista']
+        ]
+        escopo = next(iter(obras.values())) if len(obras) == 1 else 'Todas as obras disponíveis'
+        pdf = gerar_cronograma_financeiro_pdf(
+            f'Lançamentos do Financeiro · {escopo}', titulos, [], de, ate, coluna_item='Lançamento',
+        )
+    except ValueError as erro:
+        return jsonify(erro=str(erro)), 400
+    return _responder_pdf(pdf, f'previsao-financeira-{de}-{ate}.pdf')
 
 
 def _acesso_obra(obra_id, bloquear=False):
@@ -140,9 +266,13 @@ def exportar_previsao_semanal(obra_id):
     except ValueError as erro:
         return jsonify(erro=str(erro)), 400
 
+    return _responder_pdf(pdf, f'cronograma-financeiro-{obra_id}-{de}-{ate}.pdf')
+
+
+def _responder_pdf(pdf, nome):
     resposta = send_file(
         pdf, mimetype='application/pdf', as_attachment=True,
-        download_name=f'cronograma-financeiro-{obra_id}-{de}-{ate}.pdf', max_age=0,
+        download_name=nome, max_age=0,
     )
     resposta.cache_control.no_store = True
     return resposta

@@ -46,7 +46,7 @@ def _periodo_por_semana(servicos, grupos, de, ate):
             for segunda, itens in sorted(semanas.items())]
 
 
-def gerar_cronograma_financeiro_pdf(nome_obra, servicos, grupos, de, ate):
+def gerar_cronograma_financeiro_pdf(nome_obra, servicos, grupos, de, ate, coluna_item='Serviço ou grupo'):
     semanas = _periodo_por_semana(servicos, grupos, de, ate)
     total = sum(valor for _, _, itens in semanas for _, _, valor in itens)
     buffer = BytesIO()
@@ -78,7 +78,7 @@ def gerar_cronograma_financeiro_pdf(nome_obra, servicos, grupos, de, ate):
     for numero, segunda, itens in semanas:
         domingo = segunda + timedelta(days=min(6, (date.max - segunda).days))
         rotulo = f'Semana {numero}  |  {formata_data(segunda)} a {formata_data(domingo)}'
-        linhas = [[rotulo, '', ''], ['Data', 'Serviço ou grupo', 'Valor previsto']]
+        linhas = [[rotulo, '', ''], ['Data', coluna_item, 'Valor previsto']]
         linhas.extend([formata_data(dia), Paragraph(escape(nome), celula), moeda(valor)] for dia, nome, valor in itens)
         linhas.append(['', 'Total da semana no período', moeda(sum(valor for _, _, valor in itens))])
 
