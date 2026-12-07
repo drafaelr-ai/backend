@@ -1726,6 +1726,13 @@ def criar_solicitacao_abastecimento():
         if veiculo.status in ('vendido', 'inativo'):
             return jsonify({"erro": f"Veículo {veiculo.status} — não é possível autorizar abastecimento"}), 400
 
+        if not dados.get('posto_id'):
+            return jsonify({"erro": "Selecione o posto cadastrado para autorizar o abastecimento."}), 400
+        try:
+            posto = posto_combustivel_service.resolver_posto({'posto_id': dados['posto_id']}, permitir_criar=False)
+        except posto_combustivel_service.PostoInvalido as exc:
+            return jsonify({"erro": str(exc)}), 400
+
         condutor_id = _to_int(dados.get('condutor_id')) or veiculo.condutor_atual_id
         if condutor_id and not db.session.get(FrotaCondutor, condutor_id):
             return jsonify({"erro": "Condutor não encontrado"}), 400
@@ -1754,6 +1761,8 @@ def criar_solicitacao_abastecimento():
             condutor_id=condutor_id,
             token=token,
             status='pendente',
+            posto_id=posto.id,
+            posto=posto.nome,
             combustivel=(dados.get('combustivel') or veiculo.combustivel or None),
             limite_valor=limite_valor,
             observacao=(dados.get('observacao') or '').strip()[:300] or None,

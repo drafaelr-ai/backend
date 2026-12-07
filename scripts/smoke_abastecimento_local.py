@@ -45,7 +45,7 @@ app.register_blueprint(abastecimento_publico_bp)
 TABELAS = [
     'user', 'user_obra_association', 'obra', 'categoria_mo', 'funcionario',
     'frota_condutor', 'frota_veiculo', 'frota_movimentacao', 'frota_documento',
-    'frota_manutencao', 'frota_posto_combustivel', 'frota_abastecimento', 'frota_multa',
+    'frota_manutencao', 'frota_posto_combustivel', 'frota_posto_recarga', 'frota_abastecimento', 'frota_multa',
     'frota_abastecimento_solicitacao',
 ]
 
@@ -175,12 +175,22 @@ with app.app_context():
         check('POST posto repetido reaproveita cadastro -> 200',
               r.status_code == 200 and json.loads(r.data)['id'] == posto_central['id'])
 
+        posto_id = posto_central['id']
+        r = c.post('/frota/postos-combustivel', json={'nome': 'Outro posto'}, headers=h_master)
+        outro_posto_id = r.get_json()['id']
+        r = c.post(f'/frota/postos-combustivel/{posto_id}/recargas', json={'valor': 500}, headers=h_master)
+        check('recarga inicial no posto autorizado -> 201', r.status_code == 201)
+
         print('\n=== gerar autorização (compradora) ===')
+        r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_id}, headers=h_master)
+        check('POST sem posto é rejeitado -> 400', r.status_code == 400 and 'posto' in r.get_json()['erro'])
+        r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_id, 'posto_id': 999999}, headers=h_master)
+        check('POST posto inexistente -> 400', r.status_code == 400)
         r = c.post('/frota/abastecimento-solicitacoes', json={}, headers=h_master)
         check('POST sem veiculo_id -> 400', r.status_code == 400)
         r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': 999999}, headers=h_master)
         check('POST veículo inexistente -> 404', r.status_code == 404)
-        r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_outra_id}, headers=h_outro)
+        r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_outra_id, 'posto_id': posto_id}, headers=h_outro)
         check('POST veículo de outra obra (comum sem acesso) -> 201',
               r.status_code == 201, f'got {r.status_code}')  # obra2 é permitida a `outro`
         r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_id}, headers=h_outro)
@@ -188,17 +198,17 @@ with app.app_context():
         r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_inativo_id}, headers=h_master)
         check('POST veículo vendido -> 400', r.status_code == 400)
         r = c.post('/frota/abastecimento-solicitacoes',
-                   json={'veiculo_id': veic_id, 'limite_valor': 0}, headers=h_master)
+                   json={'veiculo_id': veic_id, 'posto_id': posto_id, 'limite_valor': 0}, headers=h_master)
         check('POST limite_valor zero -> 400', r.status_code == 400)
         r = c.post('/frota/abastecimento-solicitacoes',
-                   json={'veiculo_id': veic_id, 'validade_horas': 9999}, headers=h_master)
+                   json={'veiculo_id': veic_id, 'posto_id': posto_id, 'validade_horas': 9999}, headers=h_master)
         check('POST validade_horas absurda -> 400', r.status_code == 400)
         r = c.post('/frota/abastecimento-solicitacoes',
-                   json={'veiculo_id': veic_id, 'condutor_id': 999999}, headers=h_master)
+                   json={'veiculo_id': veic_id, 'posto_id': posto_id, 'condutor_id': 999999}, headers=h_master)
         check('POST condutor inexistente -> 400', r.status_code == 400)
 
         r = c.post('/frota/abastecimento-solicitacoes', json={
-            'veiculo_id': veic_id, 'limite_valor': '500,00',
+            'veiculo_id': veic_id, 'posto_id': posto_id, 'limite_valor': '500,00',
             'observacao': 'Abastecer no posto da BR-101',
         }, headers=h_master)
         check('POST autorização ok -> 201', r.status_code == 201, f'got {r.status_code}: {r.data[:300]}')
@@ -232,8 +242,8 @@ with app.app_context():
         check('público: km anterior do painel', pub['km_anterior'] == 80000)
         check('público: limite autorizado', pub['limite_valor'] == 500.0)
         check('público: instrução da compradora', 'BR-101' in (pub['observacao'] or ''))
-        check('público: oferece postos cadastrados',
-              any(p['id'] == posto_central['id'] for p in pub['postos']))
+        check('público: mostra o posto autorizado como fixo',
+              pub['posto_fixo'] and pub['posto_id'] == posto_id and pub['posto'] == 'Posto Central')
         check('público: NÃO expõe ids internos',
               'veiculo_id' not in pub and 'condutor_id' not in pub and 'id' not in pub)
         check('público: NÃO expõe o token', 'token' not in pub)
@@ -317,7 +327,7 @@ with app.app_context():
 
         r = c.post(f'/abastecimento/{token}', json={
             'km': '80.500', 'litros': '42,5', 'preco_litro': '5,89',
-            'novo_posto_nome': 'Posto Smoke Ltda', 'observacao': 'Tanque cheio',
+            'posto_id': outro_posto_id, 'novo_posto_nome': 'Posto Smoke Ltda', 'observacao': 'Tanque cheio',
         })
         check('envio ok (valor derivado de litros x preço) -> 201', r.status_code == 201,
               f'got {r.status_code}: {r.data[:300]}')
@@ -337,10 +347,14 @@ with app.app_context():
         check('abastecimento: snapshot do local do veículo',
               abast.obra_id == obra1_id and abast.local_tipo == 'obra')
         check('abastecimento: comprovante vinculado', bool(abast.comprovante_url))
-        check('abastecimento: novo posto cadastrado e vinculado',
-              abast.posto_id is not None
-              and abast.posto_cadastro.nome == 'Posto Smoke Ltda'
+        check('abastecimento: usa posto autorizado mesmo se o envio sugerir outro',
+              abast.posto_id == posto_id and abast.posto_cadastro.nome == 'Posto Central'
               and FrotaPostoCombustivel.query.count() == 2)
+        saldos = c.get('/frota/postos-combustivel/saldos', headers=h_master).get_json()['postos']
+        check('baixa automática só no saldo do posto autorizado',
+              {p['posto_id']: p['saldo'] for p in saldos} == {
+                  posto_id: round(500 - envio['resumo']['valor_total'], 2), outro_posto_id: 0,
+              })
         veic = db.session.get(FrotaVeiculo, veic_id)
         check('km do veículo atualizado', veic.km_atual == 80500)
         sol_db = db.session.get(FrotaAbastecimentoSolicitacao, sol_id)
@@ -359,7 +373,7 @@ with app.app_context():
         check('cancelar concluída -> 400', r.status_code == 400)
 
         print('\n=== cancelamento e expiração ===')
-        r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_id}, headers=h_master)
+        r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_id, 'posto_id': posto_id}, headers=h_master)
         cancelada = json.loads(r.data)
         r = c.patch(f'/frota/abastecimento-solicitacoes/{cancelada["id"]}/cancelar', headers=h_master)
         check('cancelar pendente -> 200', r.status_code == 200)
@@ -369,7 +383,7 @@ with app.app_context():
         check('envio em link cancelado -> 400', r.status_code == 400)
         check('cancelado explica o motivo', 'cancelado' in json.loads(r.data)['erro'])
 
-        r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_id}, headers=h_master)
+        r = c.post('/frota/abastecimento-solicitacoes', json={'veiculo_id': veic_id, 'posto_id': posto_id}, headers=h_master)
         expirada = json.loads(r.data)
         sol_exp = db.session.get(FrotaAbastecimentoSolicitacao, expirada['id'])
         sol_exp.expira_em = sol_exp.criado_em - timedelta(hours=1)

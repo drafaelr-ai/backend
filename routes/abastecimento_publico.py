@@ -72,9 +72,12 @@ def _parse_date(valor):
         return None
 
 
-def _buscar(token):
+def _buscar(token, *, bloquear=False):
     """(solicitação, erro_response). Erro já pronto para `return`."""
-    sol = FrotaAbastecimentoSolicitacao.query.filter_by(token=token).first()
+    consulta = FrotaAbastecimentoSolicitacao.query.filter_by(token=token)
+    if bloquear:
+        consulta = consulta.with_for_update()
+    sol = consulta.first()
     if not sol:
         return None, (jsonify({"erro": "Link não encontrado."}), 404)
     return sol, None
@@ -100,10 +103,13 @@ def obter_abastecimento_publico(token):
         if erro:
             return erro
         dados = sol.to_dict_publico()
-        postos = (FrotaPostoCombustivel.query
-                  .filter(FrotaPostoCombustivel.ativo.is_(True))
-                  .order_by(FrotaPostoCombustivel.nome.asc()).all())
-        dados['postos'] = [posto.to_dict_publico() for posto in postos]
+        dados['posto_fixo'] = sol.posto_id is not None
+        # Links antigos sem posto ainda podem ser usados com um cadastro ativo.
+        if sol.posto_id is None and sol.situacao() == 'pendente':
+            postos = (FrotaPostoCombustivel.query
+                      .filter(FrotaPostoCombustivel.ativo.is_(True))
+                      .order_by(FrotaPostoCombustivel.nome.asc()).all())
+            dados['postos'] = [posto.to_dict_publico() for posto in postos]
         return jsonify(dados), 200
     except Exception:
         logger.exception("Erro em GET /abastecimento/<token>")
@@ -234,7 +240,7 @@ def ler_comprovante(token):
 def enviar_abastecimento(token):
     """Envio final do motorista — cria o abastecimento e fecha o link."""
     try:
-        sol, erro = _buscar(token)
+        sol, erro = _buscar(token, bloquear=True)
         if erro:
             return erro
         bloqueio = _bloqueio_de_envio(sol)
@@ -278,8 +284,11 @@ def enviar_abastecimento(token):
         if data_abast > date.today():
             return jsonify({"erro": "A data do abastecimento não pode ser futura."}), 400
 
+        posto_id = sol.posto_id or dados.get('posto_id')
+        if posto_id in (None, ''):
+            return jsonify({"erro": "Selecione um posto cadastrado para registrar o abastecimento."}), 400
         try:
-            posto_cadastro = posto_combustivel_service.resolver_posto(dados)
+            posto_cadastro = posto_combustivel_service.resolver_posto({'posto_id': posto_id}, permitir_criar=False)
         except posto_combustivel_service.PostoInvalido as exc:
             return jsonify({"erro": str(exc)}), 400
 
@@ -288,8 +297,8 @@ def enviar_abastecimento(token):
             sol.litros = litros
             sol.preco_litro = preco_litro
             sol.valor_total = valor_total
-            sol.posto = posto_cadastro.nome if posto_cadastro else None
-            sol.posto_id = posto_cadastro.id if posto_cadastro else None
+            sol.posto = posto_cadastro.nome
+            sol.posto_id = posto_cadastro.id
             sol.data_abastecimento = data_abast
             sol.combustivel = (dados.get('combustivel') or sol.combustivel or None)
             sol.observacao_motorista = (dados.get('observacao') or '').strip()[:300] or None
