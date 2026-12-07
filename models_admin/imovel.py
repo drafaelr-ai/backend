@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from extensions_admin import db
+from models_admin.impostos import eh_conta_impostos
 
 
 class Imovel(db.Model):
@@ -38,12 +39,17 @@ class Imovel(db.Model):
     # Relacionamentos
     lancamentos = db.relationship('Lancamento', backref='imovel', lazy=True, cascade='all, delete-orphan')
 
+    @property
+    def eh_impostos(self):
+        return eh_conta_impostos(self.tipo, self.nome)
+
     def to_dict(self):
         return {
             'id': self.id,
             'usuario_id': self.usuario_id,
             'nome': self.nome,
             'tipo': self.tipo,
+            'eh_impostos': self.eh_impostos,
             'endereco': self.endereco,
             'cidade': self.cidade,
             'estado': self.estado,

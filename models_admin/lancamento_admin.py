@@ -1,11 +1,18 @@
 from datetime import datetime, date
 
 from extensions_admin import db
+from models_admin.impostos import PADROES_EMPRESAS
+
+
+EMPRESAS_SQL = ', '.join(f"'{empresa}'" for empresa in PADROES_EMPRESAS)
 
 
 class Lancamento(db.Model):
     """Lançamentos de despesas e receitas por imóvel"""
     __tablename__ = 'admin_lancamento'
+    __table_args__ = (
+        db.CheckConstraint(f'empresa_imposto IN ({EMPRESAS_SQL})', name='ck_admin_lancamento_empresa_imposto'),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     imovel_id = db.Column(db.Integer, db.ForeignKey('admin_imovel.id'), nullable=False)
@@ -15,6 +22,7 @@ class Lancamento(db.Model):
     descricao = db.Column(db.String(300), nullable=False)
     valor = db.Column(db.Float, nullable=False)
     tipo = db.Column(db.String(20), nullable=False)  # despesa, receita
+    empresa_imposto = db.Column(db.String(20))
 
     # Datas
     data_lancamento = db.Column(db.Date, nullable=False, default=date.today)
@@ -44,6 +52,8 @@ class Lancamento(db.Model):
             'id': self.id,
             'imovel_id': self.imovel_id,
             'imovel_nome': self.imovel.nome if self.imovel else None,
+            'eh_imposto': self.imovel.eh_impostos if self.imovel else False,
+            'empresa_imposto': self.empresa_imposto,
             'categoria_id': self.categoria_id,
             'categoria_nome': self.categoria.nome if self.categoria else None,
             'categoria_icone': self.categoria.icone if self.categoria else '💰',

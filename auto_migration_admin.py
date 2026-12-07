@@ -25,6 +25,27 @@ _LOCK_MIGRATION_ADMIN = 728194056
 _LOCK_ESPERA_ADMIN = '240s'
 
 
+def migrar_empresas_impostos(cur):
+    from models_admin.impostos import inferir_empresa
+    from models_admin.lancamento_admin import EMPRESAS_SQL
+
+    cur.execute(f"""
+        ALTER TABLE admin_lancamento ADD COLUMN IF NOT EXISTS empresa_imposto VARCHAR(20)
+            CONSTRAINT ck_admin_lancamento_empresa_imposto CHECK (empresa_imposto IN ({EMPRESAS_SQL}));
+    """)
+    cur.execute("""
+        SELECT l.id, l.descricao
+          FROM admin_lancamento l JOIN admin_imovel i ON i.id = l.imovel_id
+         WHERE i.tipo = 'geral' AND lower(btrim(i.nome)) = 'impostos' AND l.empresa_imposto IS NULL;
+    """)
+    atribuicoes = [(empresa, id_) for id_, descricao in cur.fetchall() if (empresa := inferir_empresa(descricao))]
+    if atribuicoes:
+        cur.executemany("""
+            UPDATE admin_lancamento SET empresa_imposto = %s WHERE id = %s AND empresa_imposto IS NULL;
+        """, atribuicoes)
+        logger.info("Empresa atribuída em %s lançamentos de impostos", cur.rowcount)
+
+
 def run_auto_migration_admin():
     """Aplica migrations e indexes no banco admin."""
     url = os.environ.get('DATABASE_URL_ADMIN', '')
@@ -118,6 +139,7 @@ def run_auto_migration_admin():
         cur.execute("ALTER TABLE superlink ADD COLUMN IF NOT EXISTS refs JSONB;")
         logger.info("auto_migration_admin: refs garantida em superlink")
 
+        migrar_empresas_impostos(cur)
         conn.commit()
         cur.close()
 

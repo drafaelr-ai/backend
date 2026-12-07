@@ -7,6 +7,7 @@ from sqlalchemy import extract
 
 from extensions_admin import db
 from models_admin import Imovel, Lancamento
+from models_admin.impostos import PADROES_EMPRESAS
 from services_admin import get_current_user
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,9 @@ def criar_lancamento():
             return jsonify({'erro': 'Imovel nao encontrado'}), 404
         if user.role != 'admin' and imovel.usuario_id != user.id:
             return jsonify({'erro': 'Acesso negado ao imovel'}), 403
+        empresa = dados.get('empresa_imposto') if imovel.eh_impostos else None
+        if imovel.eh_impostos and (not isinstance(empresa, str) or empresa not in PADROES_EMPRESAS):
+            return jsonify({'erro': 'Selecione a empresa do lançamento de imposto.'}), 400
 
         data_lanc = date.fromisoformat(dados.get('data_lancamento', date.today().isoformat()))
         data_venc = date.fromisoformat(dados['data_vencimento']) if dados.get('data_vencimento') else None
@@ -118,6 +122,7 @@ def criar_lancamento():
                 descricao=descricao,
                 valor=float(dados.get('valor', 0)),
                 tipo=dados.get('tipo', 'despesa'),
+                empresa_imposto=empresa,
                 data_lancamento=data_lanc_parcela,
                 data_vencimento=data_venc_parcela,
                 data_pagamento=date.fromisoformat(dados['data_pagamento']) if dados.get('data_pagamento') and i == 0 else None,
@@ -214,6 +219,12 @@ def atualizar_lancamento(lancamento_id):
         return jsonify({'erro': 'Acesso negado'}), 403
     try:
         dados = request.get_json(silent=True) or {}
+
+        if lancamento.imovel.eh_impostos and 'empresa_imposto' in dados:
+            empresa = dados['empresa_imposto']
+            if not isinstance(empresa, str) or empresa not in PADROES_EMPRESAS:
+                return jsonify({'erro': 'Selecione a empresa do lançamento de imposto.'}), 400
+            lancamento.empresa_imposto = empresa
 
         lancamento.categoria_id = dados.get('categoria_id', lancamento.categoria_id)
         lancamento.descricao = dados.get('descricao', lancamento.descricao)
