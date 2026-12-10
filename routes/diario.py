@@ -18,6 +18,7 @@ from extensions import db
 from models.diario_obra import DiarioObra
 from models.diario_imagem import DiarioImagem
 from models.obra import Obra
+from models.planejamento_atividade import PlanejamentoAtividade
 from models.user import User
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -55,6 +56,69 @@ QUALIDADE_FOTO_PDF = 75
 # derrubar a conexao — por tempo em vez de memoria. Passando disto o PDF sai
 # inteiro no texto e diz, no proprio documento, quantas fotos ficaram de fora.
 MAX_FOTOS_PDF = 150
+
+# A descricao e o que sobra do dia quando ninguem lembra mais da obra. Uma
+# linha de tres palavras nao serve de registro, entao ha um piso. 20
+# caracteres e curto o bastante para nao atrapalhar quem esta com o celular na
+# mao no canteiro, e longo o bastante para exigir uma frase.
+MIN_DESCRICAO_DIARIO = 20
+
+
+def _texto_limpo(valor):
+    return (valor or '').strip()
+
+
+def _erro_de_titulo(titulo):
+    if not _texto_limpo(titulo):
+        return 'titulo', 'Informe a atividade.'
+    return None
+
+
+def _erro_de_descricao(descricao):
+    texto = _texto_limpo(descricao)
+    if len(texto) < MIN_DESCRICAO_DIARIO:
+        return 'descricao', (
+            'Descreva o dia com pelo menos '
+            f'{MIN_DESCRICAO_DIARIO} caracteres.'
+        )
+    return None
+
+
+def _bloco_do_dia(story, styles, mostrados, rotulo, valor):
+    """Escreve um campo do dia uma vez so.
+
+    Os campos do dia (descricao, equipe, equipamentos) sao gravados iguais em
+    todas as entradas daquele dia, entao `mostrados` corta a repeticao.
+    Entradas antigas, de antes do formulario por dia, trazem textos diferentes
+    em cada uma — e essas continuam saindo inteiras, sob a sua atividade.
+    """
+    texto = (valor or '').strip()
+    if not texto or (rotulo, texto) in mostrados:
+        return
+    mostrados.add((rotulo, texto))
+    story.append(Paragraph(f"<b>{rotulo}:</b>", styles['Normal']))
+    story.append(Paragraph(_texto_pdf(texto), styles['Normal']))
+    story.append(Spacer(1, 0.3 * cm))
+
+
+def _linha_do_clima(story, styles, mostrados, entrada):
+    partes = []
+    if entrada.clima:
+        partes.append(f"Clima: {entrada.clima}")
+    if entrada.temperatura:
+        partes.append(f"Temperatura: {entrada.temperatura}")
+    texto = " | ".join(partes)
+    if not texto or ('clima', texto) in mostrados:
+        return
+    mostrados.add(('clima', texto))
+    story.append(Paragraph(_texto_pdf(texto), styles['Normal']))
+    story.append(Spacer(1, 0.2 * cm))
+
+
+def _resposta_de_erro(problema):
+    """400 sempre. 422 derruba a sessao no cliente (docs/CONVENCOES.md)."""
+    campo, mensagem = problema
+    return jsonify({'erro': mensagem, 'campo': campo}), 400
 
 
 def _texto_pdf(valor):
@@ -177,6 +241,75 @@ def listar_diario_obra(obra_id):
         return jsonify({"erro": "Erro interno no servidor"}), 500
 
 
+def _atividade_planejada_valida(obra_id, valor):
+    """Id de atividade do planejamento, so se for da mesma obra.
+
+    Sem esta checagem o campo viraria um ponteiro para qualquer linha de
+    qualquer obra, vindo direto do corpo da requisicao.
+    """
+    if valor in (None, ''):
+        return None
+    try:
+        atividade_id = int(valor)
+    except (TypeError, ValueError):
+        return None
+    existe = db.session.query(PlanejamentoAtividade.id).filter(
+        PlanejamentoAtividade.id == atividade_id,
+        PlanejamentoAtividade.obra_id == obra_id,
+    ).first()
+    return atividade_id if existe else None
+
+
+@diario_bp.route('/obras/<int:obra_id>/diario/atividades-planejadas',
+                 methods=['GET', 'OPTIONS'])
+@jwt_required()
+def listar_atividades_planejadas(obra_id):
+    """Atividades do planejamento da obra para preencher o diario.
+
+    Lista propria em vez de reusar GET /obras/<id>/planejamento/atividades
+    porque aquela devolve apontamentos e restricoes de cada atividade — um
+    payload grande para alimentar um campo de escolha. Aqui so saem as cinco
+    colunas que o formulario mostra, direto do SELECT.
+    """
+    if request.method == 'OPTIONS':
+        return make_response(jsonify({"message": "OPTIONS request allowed"}), 200)
+    try:
+        current_user = get_current_user()
+        if not user_has_access_to_obra(current_user, obra_id):
+            return jsonify({"erro": "Acesso negado a esta obra"}), 403
+
+        linhas = (
+            db.session.query(
+                PlanejamentoAtividade.id,
+                PlanejamentoAtividade.titulo,
+                PlanejamentoAtividade.etapa_nome,
+                PlanejamentoAtividade.responsavel,
+                PlanejamentoAtividade.status,
+            )
+            .filter(PlanejamentoAtividade.obra_id == obra_id)
+            .order_by(
+                PlanejamentoAtividade.data_inicio.asc().nulls_last(),
+                PlanejamentoAtividade.id.asc(),
+            )
+            .limit(300)
+            .all()
+        )
+        return jsonify({'atividades': [
+            {
+                'id': linha.id,
+                'titulo': linha.titulo,
+                'etapa_nome': linha.etapa_nome,
+                'responsavel': linha.responsavel,
+                'status': linha.status,
+            }
+            for linha in linhas
+        ]}), 200
+    except Exception as e:
+        logger.error(
+            f"--- [ERRO] GET /obras/{obra_id}/diario/atividades-planejadas: {e} ---")
+        return jsonify({"erro": "Erro interno no servidor"}), 500
+
+
 @diario_bp.route('/obras/<int:obra_id>/diario', methods=['POST', 'OPTIONS'])
 @jwt_required()
 def criar_entrada_diario(obra_id):
@@ -190,15 +323,22 @@ def criar_entrada_diario(obra_id):
 
         data = request.get_json()
 
+        problema = _erro_de_titulo(data.get('titulo')) or _erro_de_descricao(data.get('descricao'))
+        if problema:
+            return _resposta_de_erro(problema)
+
         entrada = DiarioObra(
             obra_id=obra_id,
             data=datetime.strptime(data.get('data'), '%Y-%m-%d').date() if data.get('data') else datetime.utcnow().date(),
-            titulo=data.get('titulo'),
-            descricao=data.get('descricao'),
+            titulo=_texto_limpo(data.get('titulo')),
+            descricao=_texto_limpo(data.get('descricao')),
             clima=data.get('clima'),
             temperatura=data.get('temperatura'),
             equipe_presente=data.get('equipe_presente'),
             atividades_realizadas=data.get('atividades_realizadas'),
+            responsavel=_texto_limpo(data.get('responsavel'))[:160] or None,
+            planejamento_atividade_id=_atividade_planejada_valida(
+                obra_id, data.get('planejamento_atividade_id')),
             materiais_utilizados=data.get('materiais_utilizados'),
             equipamentos_utilizados=data.get('equipamentos_utilizados'),
             observacoes=data.get('observacoes'),
@@ -287,12 +427,28 @@ def atualizar_entrada_diario(entrada_id):
 
         data = request.get_json()
 
+        # So valida o que veio no corpo: uma atualizacao parcial de uma
+        # entrada antiga, feita antes desta regra existir, nao pode ser
+        # recusada por um campo que a chamada nem toca.
+        problema = None
+        if 'titulo' in data:
+            problema = _erro_de_titulo(data['titulo'])
+        if not problema and 'descricao' in data:
+            problema = _erro_de_descricao(data['descricao'])
+        if problema:
+            return _resposta_de_erro(problema)
+
         if 'data' in data:
             entrada.data = datetime.strptime(data['data'], '%Y-%m-%d').date()
         if 'titulo' in data:
-            entrada.titulo = data['titulo']
+            entrada.titulo = _texto_limpo(data['titulo'])
         if 'descricao' in data:
-            entrada.descricao = data['descricao']
+            entrada.descricao = _texto_limpo(data['descricao'])
+        if 'responsavel' in data:
+            entrada.responsavel = _texto_limpo(data['responsavel'])[:160] or None
+        if 'planejamento_atividade_id' in data:
+            entrada.planejamento_atividade_id = _atividade_planejada_valida(
+                entrada.obra_id, data['planejamento_atividade_id'])
         if 'clima' in data:
             entrada.clima = data['clima']
         if 'temperatura' in data:
@@ -476,7 +632,7 @@ def gerar_relatorio_diario(obra_id):
         entradas = (
             query
             .options(selectinload(DiarioObra.imagens).defer(DiarioImagem.arquivo_base64))
-            .order_by(DiarioObra.data.asc())
+            .order_by(DiarioObra.data.asc(), DiarioObra.id.asc())
             .all()
         )
 
@@ -518,103 +674,121 @@ def gerar_relatorio_diario(obra_id):
         story.append(info_table)
         story.append(Spacer(1, 1*cm))
 
+        # O diario e do dia; as atividades ficam dentro dele. Antes o laco era
+        # por entrada e cada atividade reimprimia a data, o clima, a descricao
+        # e a equipe — um dia com cinco atividades saia com o mesmo paragrafo
+        # cinco vezes. Agora o cabecalho do dia sai uma vez e as atividades
+        # vem embaixo.
+        dias = []
         for entrada in entradas:
-            story.append(Paragraph(f"<b>{entrada.data.strftime('%d/%m/%Y')}</b> - {_texto_pdf(entrada.titulo)}", styles['Heading2']))
+            if not dias or dias[-1][0] != entrada.data:
+                dias.append((entrada.data, []))
+            dias[-1][1].append(entrada)
 
-            if entrada.clima or entrada.temperatura:
-                clima_info = []
-                if entrada.clima:
-                    clima_info.append(f"Clima: {entrada.clima}")
-                if entrada.temperatura:
-                    clima_info.append(f"Temperatura: {entrada.temperatura}")
-                story.append(Paragraph(_texto_pdf(" | ".join(clima_info)), styles['Normal']))
-                story.append(Spacer(1, 0.2*cm))
+        for data_dia, atividades_do_dia in dias:
+            mostrados = set()
+            cabecalho = atividades_do_dia[0]
+            plural = 's' if len(atividades_do_dia) > 1 else ''
+            story.append(Paragraph(
+                f"<b>{data_dia.strftime('%d/%m/%Y')}</b> — "
+                f"{len(atividades_do_dia)} atividade{plural}",
+                styles['Heading2']))
+            _linha_do_clima(story, styles, mostrados, cabecalho)
+            _bloco_do_dia(story, styles, mostrados, 'Descrição', cabecalho.descricao)
+            _bloco_do_dia(story, styles, mostrados, 'Equipe Presente', cabecalho.equipe_presente)
+            _bloco_do_dia(story, styles, mostrados, 'Equipamentos Utilizados',
+                          cabecalho.equipamentos_utilizados)
 
-            if entrada.descricao:
-                story.append(Paragraph("<b>Descrição:</b>", styles['Normal']))
-                story.append(Paragraph(_texto_pdf(entrada.descricao), styles['Normal']))
-                story.append(Spacer(1, 0.3*cm))
+            for entrada in atividades_do_dia:
+                story.append(Paragraph(_texto_pdf(entrada.titulo), styles['Heading3']))
+                if entrada.responsavel:
+                    story.append(Paragraph(
+                        f"<b>Responsável:</b> {_texto_pdf(entrada.responsavel)}",
+                        styles['Normal']))
+                    story.append(Spacer(1, 0.2*cm))
 
-            if entrada.atividades_realizadas:
-                story.append(Paragraph("<b>Atividades Realizadas:</b>", styles['Normal']))
-                story.append(Paragraph(_texto_pdf(entrada.atividades_realizadas), styles['Normal']))
-                story.append(Spacer(1, 0.3*cm))
+                _linha_do_clima(story, styles, mostrados, entrada)
+                _bloco_do_dia(story, styles, mostrados, 'Descrição', entrada.descricao)
+                _bloco_do_dia(story, styles, mostrados, 'Equipe Presente', entrada.equipe_presente)
+                _bloco_do_dia(story, styles, mostrados, 'Equipamentos Utilizados',
+                              entrada.equipamentos_utilizados)
 
-            if entrada.equipe_presente:
-                story.append(Paragraph("<b>Equipe Presente:</b>", styles['Normal']))
-                story.append(Paragraph(_texto_pdf(entrada.equipe_presente), styles['Normal']))
-                story.append(Spacer(1, 0.3*cm))
+                if entrada.atividades_realizadas:
+                    story.append(Paragraph("<b>Atividades Realizadas:</b>", styles['Normal']))
+                    story.append(Paragraph(_texto_pdf(entrada.atividades_realizadas), styles['Normal']))
+                    story.append(Spacer(1, 0.3*cm))
 
-            if entrada.materiais_utilizados:
-                story.append(Paragraph("<b>Materiais Utilizados:</b>", styles['Normal']))
-                story.append(Paragraph(_texto_pdf(entrada.materiais_utilizados), styles['Normal']))
-                story.append(Spacer(1, 0.3*cm))
+                if entrada.materiais_utilizados:
+                    story.append(Paragraph("<b>Materiais Utilizados:</b>", styles['Normal']))
+                    story.append(Paragraph(_texto_pdf(entrada.materiais_utilizados), styles['Normal']))
+                    story.append(Spacer(1, 0.3*cm))
 
-            if entrada.observacoes:
-                story.append(Paragraph("<b>Observações:</b>", styles['Normal']))
-                story.append(Paragraph(_texto_pdf(entrada.observacoes), styles['Normal']))
-                story.append(Spacer(1, 0.3*cm))
+                if entrada.observacoes:
+                    story.append(Paragraph("<b>Observações:</b>", styles['Normal']))
+                    story.append(Paragraph(_texto_pdf(entrada.observacoes), styles['Normal']))
+                    story.append(Spacer(1, 0.3*cm))
 
-            anexos = sorted(entrada.imagens, key=lambda i: (i.ordem or 0, i.id))
-            if anexos:
-                story.append(Paragraph(f"<b>Imagens:</b> {len(anexos)} foto(s)", styles['Normal']))
-                story.append(Spacer(1, 0.3*cm))
+                anexos = sorted(entrada.imagens, key=lambda i: (i.ordem or 0, i.id))
+                if anexos:
+                    story.append(Paragraph(f"<b>Imagens:</b> {len(anexos)} foto(s)", styles['Normal']))
+                    story.append(Spacer(1, 0.3*cm))
 
-                for img_obj in anexos:
-                    nome = img_obj.arquivo_nome or 'anexo'
-                    # A legenda e o comentario que a pessoa escreveu na foto;
-                    # o nome do arquivo so entra quando nao ha comentario.
-                    rotulo = (img_obj.legenda or '').strip() or nome
+                    for img_obj in anexos:
+                        nome = img_obj.arquivo_nome or 'anexo'
+                        # A legenda e o comentario que a pessoa escreveu na foto;
+                        # o nome do arquivo so entra quando nao ha comentario.
+                        rotulo = (img_obj.legenda or '').strip() or nome
 
-                    if nome.lower().endswith('.pdf'):
-                        story.append(Paragraph(
-                            f"<i>Anexo em PDF: {_texto_pdf(rotulo)}</i>", styles['Normal']))
-                        story.append(Spacer(1, 0.3*cm))
-                        continue
+                        if nome.lower().endswith('.pdf'):
+                            story.append(Paragraph(
+                                f"<i>Anexo em PDF: {_texto_pdf(rotulo)}</i>", styles['Normal']))
+                            story.append(Spacer(1, 0.3*cm))
+                            continue
 
-                    if fotos_no_pdf >= MAX_FOTOS_PDF:
-                        fotos_omitidas += 1
-                        continue
+                        if fotos_no_pdf >= MAX_FOTOS_PDF:
+                            fotos_omitidas += 1
+                            continue
 
-                    try:
-                        # Uma foto por vez: o base64 e buscado agora, usado e
-                        # descartado, em vez de ficarem todos vivos na sessao.
-                        base64_texto = db.session.query(
-                            DiarioImagem.arquivo_base64
-                        ).filter(DiarioImagem.id == img_obj.id).scalar()
+                        try:
+                            # Uma foto por vez: o base64 e buscado agora, usado e
+                            # descartado, em vez de ficarem todos vivos na sessao.
+                            base64_texto = db.session.query(
+                                DiarioImagem.arquivo_base64
+                            ).filter(DiarioImagem.id == img_obj.id).scalar()
 
-                        caminho = os.path.join(temp_fotos, f"{img_obj.id}.jpg")
-                        tamanho = _preparar_foto_para_pdf(base64_texto, caminho)
-                        if not tamanho:
-                            raise ValueError('arquivo vazio ou ilegivel')
-                        largura_px, altura_px = tamanho
+                            caminho = os.path.join(temp_fotos, f"{img_obj.id}.jpg")
+                            tamanho = _preparar_foto_para_pdf(base64_texto, caminho)
+                            if not tamanho:
+                                raise ValueError('arquivo vazio ou ilegivel')
+                            largura_px, altura_px = tamanho
 
-                        # lazy=2: o reportlab abre o arquivo so para desenhar a
-                        # pagina e fecha em seguida. E o que mantem a memoria
-                        # plana por mais fotos que o diario tenha.
-                        img = Image(caminho, lazy=2)
+                            # lazy=2: o reportlab abre o arquivo so para desenhar a
+                            # pagina e fecha em seguida. E o que mantem a memoria
+                            # plana por mais fotos que o diario tenha.
+                            img = Image(caminho, lazy=2)
 
-                        max_width = 15 * cm
-                        max_height = 12 * cm
+                            max_width = 15 * cm
+                            max_height = 12 * cm
 
-                        aspect = altura_px / largura_px
-                        img.drawWidth = min(largura_px, max_width)
-                        img.drawHeight = img.drawWidth * aspect
-                        if img.drawHeight > max_height:
-                            img.drawHeight = max_height
-                            img.drawWidth = max_height / aspect
+                            aspect = altura_px / largura_px
+                            img.drawWidth = min(largura_px, max_width)
+                            img.drawHeight = img.drawWidth * aspect
+                            if img.drawHeight > max_height:
+                                img.drawHeight = max_height
+                                img.drawWidth = max_height / aspect
 
-                        story.append(img)
-                        story.append(Paragraph(f"<i>{_texto_pdf(rotulo)}</i>", styles['Normal']))
-                        story.append(Spacer(1, 0.3*cm))
-                        fotos_no_pdf += 1
+                            story.append(img)
+                            story.append(Paragraph(f"<i>{_texto_pdf(rotulo)}</i>", styles['Normal']))
+                            story.append(Spacer(1, 0.3*cm))
+                            fotos_no_pdf += 1
 
-                    except Exception as img_error:
-                        logger.exception(f"--- [ERRO] Erro ao processar imagem {img_obj.id}: {str(img_error)} ---")
-                        story.append(Paragraph(f"<i>[Erro ao carregar imagem: {_texto_pdf(nome)}]</i>", styles['Normal']))
-                        story.append(Spacer(1, 0.3*cm))
+                        except Exception as img_error:
+                            logger.exception(f"--- [ERRO] Erro ao processar imagem {img_obj.id}: {str(img_error)} ---")
+                            story.append(Paragraph(f"<i>[Erro ao carregar imagem: {_texto_pdf(nome)}]</i>", styles['Normal']))
+                            story.append(Spacer(1, 0.3*cm))
 
-            story.append(Spacer(1, 0.5*cm))
+                story.append(Spacer(1, 0.4*cm))
+
             story.append(Paragraph("_" * 100, styles['Normal']))
             story.append(Spacer(1, 0.5*cm))
 

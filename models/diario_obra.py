@@ -14,6 +14,13 @@ class DiarioObra(db.Model):
     temperatura = db.Column(db.String(50), nullable=True)
     equipe_presente = db.Column(db.Text, nullable=True)
     atividades_realizadas = db.Column(db.Text, nullable=True)
+    # Quem tocou esta atividade. Fica na entrada, nao no dia: o diario do dia
+    # tem varias atividades e cada uma pode ser de uma equipe diferente.
+    responsavel = db.Column(db.String(160), nullable=True)
+    # Atividade do planejamento de onde esta veio, quando veio de la. Integer
+    # solto de proposito: criado_por tambem e, e o auto_migration ja derruba a
+    # FK de diario_obra (diario_obra_criado_por_fkey) para nao travar delete.
+    planejamento_atividade_id = db.Column(db.Integer, nullable=True)
     materiais_utilizados = db.Column(db.Text, nullable=True)
     equipamentos_utilizados = db.Column(db.Text, nullable=True)
     observacoes = db.Column(db.Text, nullable=True)
@@ -37,6 +44,8 @@ class DiarioObra(db.Model):
             'temperatura': self.temperatura,
             'equipe_presente': self.equipe_presente,
             'atividades_realizadas': self.atividades_realizadas,
+            'responsavel': self.responsavel,
+            'planejamento_atividade_id': self.planejamento_atividade_id,
             'materiais_utilizados': self.materiais_utilizados,
             'equipamentos_utilizados': self.equipamentos_utilizados,
             'observacoes': self.observacoes,

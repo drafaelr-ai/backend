@@ -127,8 +127,11 @@ cli = app.test_client()
 
 
 def nova_entrada(titulo, dia, quem=None):
+    # A descrição do dia tem piso de MIN_DESCRICAO_DIARIO caracteres; sem ela
+    # o POST para em 400 antes de chegar ao aviso, que é o que se testa aqui.
     return cli.post(f'/obras/{ID_OBRA}/diario',
-                    json={'data': dia, 'titulo': titulo},
+                    json={'data': dia, 'titulo': titulo,
+                          'descricao': 'Dia de trabalho normal no canteiro.'},
                     headers=auth(quem or ID_AUTOR))
 
 
