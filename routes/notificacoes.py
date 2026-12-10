@@ -202,6 +202,30 @@ def remover_dispositivo_push():
         return jsonify({"erro": "Erro interno no servidor"}), 500
 
 
+@notificacoes_bp.route('/push/teste', methods=['POST', 'OPTIONS'])
+@jwt_required()
+def testar_push():
+    """Manda um aviso de teste para os aparelhos DESTE usuário e conta o que
+    aconteceu.
+
+    Só alcança os próprios aparelhos de quem chama — não dá para usar isto
+    para cutucar o celular de outra pessoa. É o diagnóstico que faltava:
+    antes, saber por que o push não chegava exigia token na mão e curl.
+    """
+    if request.method == 'OPTIONS':
+        return make_response(jsonify({"message": "OPTIONS allowed"}), 200)
+    try:
+        from services.push_service import enviar_teste
+        resultado = enviar_teste(int(get_jwt_identity()))
+        # 200 mesmo quando não enviou: "não chegou, e o motivo é este" é
+        # resposta bem-sucedida do diagnóstico, não erro de servidor. E o
+        # fetchWithAuth do front desloga em 401/422, então nada de 4xx aqui.
+        return jsonify(resultado), 200
+    except Exception as e:
+        logger.exception(f"--- [ERRO] POST /notificacoes/push/teste: {e} ---")
+        return jsonify({"erro": "Erro interno no servidor"}), 500
+
+
 @notificacoes_bp.route('/push/status', methods=['GET', 'OPTIONS'])
 @jwt_required()
 def status_push():

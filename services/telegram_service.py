@@ -29,6 +29,7 @@ CATEGORIAS = {
     'boletos': 'Boletos e vencimentos',
     'financeiro': 'Pagamentos e orçamentos',
     'frota': 'Frota e veículos',
+    'diario': 'Diário de obras',
     'outros': 'Demais avisos',
 }
 
@@ -49,6 +50,8 @@ def categoria_do_tipo(tipo):
         return 'financeiro'
     if t.startswith('frota_'):
         return 'frota'
+    if t.startswith('diario'):
+        return 'diario'
     return 'outros'
 
 
