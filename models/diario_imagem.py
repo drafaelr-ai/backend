@@ -1,4 +1,7 @@
 from datetime import datetime
+
+from sqlalchemy import func
+
 from extensions import db
 
 
@@ -14,6 +17,14 @@ class DiarioImagem(db.Model):
     ordem = db.Column(db.Integer, default=0)
     criado_em = db.Column(db.DateTime, default=datetime.utcnow)
 
+    # has_image calculado no proprio SELECT. A lista do diario carrega as
+    # imagens com defer(arquivo_base64) para nao arrastar megabytes de texto
+    # que ela nem devolve; ler self.arquivo_base64 aqui desfaria isso,
+    # buscando a coluna de volta imagem por imagem.
+    tem_arquivo = db.column_property(
+        func.coalesce(func.length(arquivo_base64), 0) > 0
+    )
+
     def to_dict(self, include_base64=False):
         """Retorna dict. Por padrao NAO inclui base64 para economizar banda"""
         result = {
@@ -23,7 +34,7 @@ class DiarioImagem(db.Model):
             'legenda': self.legenda,
             'ordem': self.ordem,
             'criado_em': self.criado_em.strftime('%Y-%m-%d %H:%M:%S') if self.criado_em else None,
-            'has_image': bool(self.arquivo_base64)
+            'has_image': bool(self.tem_arquivo)
         }
         if include_base64:
             result['arquivo_base64'] = self.arquivo_base64

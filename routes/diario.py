@@ -1,12 +1,18 @@
 import io
+import os
 import base64
 import logging
+import shutil
+import tempfile
 import traceback
 from datetime import datetime
+from xml.sax.saxutils import escape
 
 from flask import Blueprint, request, jsonify, make_response, send_file
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from PIL import Image as PILImage, ImageOps
 from sqlalchemy import func
+from sqlalchemy.orm import defer, selectinload
 
 from extensions import db
 from models.diario_obra import DiarioObra
@@ -23,6 +29,64 @@ logger = logging.getLogger(__name__)
 
 diario_bp = Blueprint('diario', __name__)
 
+# Fotos do PDF: por que reduzir antes e abrir com lazy=2.
+#
+# O laco antigo decodificava o base64 de TODAS as fotos e entregava cada uma ao
+# reportlab como BytesIO. O reportlab segura o bitmap descomprimido ate o
+# doc.build(), e um JPEG de 1920x1920 vira ~11 MB crus. Medido aqui com 20
+# fotos: 549 MB de pico. A maquina do Fly tem 512 MB para DOIS workers
+# (fly.obraly.toml + Dockerfile.obraly), entao o worker morria no meio do
+# request — a conexao caia sem status HTTP nenhum e o navegador so conseguia
+# dizer "Sem conexao com o servidor".
+#
+# Agora cada foto e reduzida com o Pillow, gravada em arquivo temporario e
+# passada com lazy=2, que faz o reportlab abrir o arquivo so na hora de
+# desenhar a pagina e fechar depois. Medido: 78 MB com 20 fotos e 86 MB com 60
+# — plano. 1400 px numa largura de 15 cm da ~237 dpi, bem acima do que o papel
+# resolve.
+LADO_MAX_FOTO_PDF = 1400
+QUALIDADE_FOTO_PDF = 75
+
+# Teto de seguranca. Com lazy=2 a memoria parou de crescer, mas o tempo cresce
+# (~0,1 s por foto so no redimensionamento) e o gunicorn mata o worker em 120 s
+# (Dockerfile.obraly). Sem teto, um diario de centenas de fotos voltaria a
+# derrubar a conexao — por tempo em vez de memoria. Passando disto o PDF sai
+# inteiro no texto e diz, no proprio documento, quantas fotos ficaram de fora.
+MAX_FOTOS_PDF = 150
+
+
+def _texto_pdf(valor):
+    """Texto da pessoa pronto para um Paragraph do reportlab.
+
+    O Paragraph interpreta mini-HTML, entao um "<" ou um "&" solto na
+    descricao derrubava o relatorio inteiro com um erro de parse. E a quebra
+    de linha vira <br/> para o PDF mostrar o mesmo que a tela, que usa
+    white-space: pre-wrap.
+    """
+    return escape(valor or '').replace('\n', '<br/>')
+
+
+def _preparar_foto_para_pdf(base64_texto, destino):
+    """Grava a foto reduzida em `destino`. Devolve (largura, altura) ou None.
+
+    Devolve None em vez de levantar: uma foto corrompida nao pode derrubar o
+    relatorio inteiro — quem chama escreve uma linha no lugar dela.
+    """
+    try:
+        bruto = base64.b64decode(base64_texto or '')
+    except Exception:
+        return None
+    if not bruto:
+        return None
+
+    with PILImage.open(io.BytesIO(bruto)) as aberta:
+        # Foto de celular costuma vir deitada com a rotacao so no EXIF.
+        endireitada = ImageOps.exif_transpose(aberta)
+        convertida = endireitada.convert('RGB')
+        convertida.thumbnail((LADO_MAX_FOTO_PDF, LADO_MAX_FOTO_PDF), PILImage.LANCZOS)
+        convertida.save(destino, 'JPEG', quality=QUALIDADE_FOTO_PDF, optimize=True)
+        return convertida.size
+
 
 @diario_bp.route('/obras/<int:obra_id>/diario', methods=['GET', 'OPTIONS'])
 @jwt_required()
@@ -35,7 +99,17 @@ def listar_diario_obra(obra_id):
         if not user_has_access_to_obra(current_user, obra_id):
             return jsonify({"erro": "Acesso negado a esta obra"}), 403
 
-        entradas = DiarioObra.query.filter_by(obra_id=obra_id).order_by(DiarioObra.data.desc()).all()
+        # defer no base64: a lista nunca devolve a foto (to_dict usa
+        # include_base64=False), mas sem isto o SQLAlchemy puxava o texto
+        # inteiro de cada imagem do banco so para jogar fora. Num dia com 18
+        # fotos sao ~7 MB de texto por request, numa maquina de 512 MB.
+        entradas = (
+            DiarioObra.query
+            .filter_by(obra_id=obra_id)
+            .options(selectinload(DiarioObra.imagens).defer(DiarioImagem.arquivo_base64))
+            .order_by(DiarioObra.data.desc())
+            .all()
+        )
 
         return jsonify({
             'entradas': [entrada.to_dict() for entrada in entradas]
@@ -310,6 +384,7 @@ def gerar_relatorio_diario(obra_id):
     """Gera relatório PDF do diário de obras"""
     if request.method == 'OPTIONS':
         return make_response(jsonify({"message": "OPTIONS request allowed"}), 200)
+    temp_fotos = None
     try:
         current_user = get_current_user()
         if not user_has_access_to_obra(current_user, obra_id):
@@ -329,7 +404,18 @@ def gerar_relatorio_diario(obra_id):
         if data_fim:
             query = query.filter(DiarioObra.data <= datetime.strptime(data_fim, '%Y-%m-%d').date())
 
-        entradas = query.order_by(DiarioObra.data.asc()).all()
+        entradas = (
+            query
+            .options(selectinload(DiarioObra.imagens).defer(DiarioImagem.arquivo_base64))
+            .order_by(DiarioObra.data.asc())
+            .all()
+        )
+
+        # Cada foto e lida do banco, reduzida e gravada aqui, uma de cada vez.
+        # O diretorio inteiro some no finally, inclusive se o build falhar.
+        temp_fotos = tempfile.mkdtemp(prefix='diario_pdf_')
+        fotos_no_pdf = 0
+        fotos_omitidas = 0
 
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=2*cm, leftMargin=2*cm, topMargin=2*cm, bottomMargin=2*cm)
@@ -337,7 +423,7 @@ def gerar_relatorio_diario(obra_id):
         story = []
         styles = getSampleStyleSheet()
 
-        titulo = Paragraph(f"<b>Diário de Obras - {obra.nome}</b>", styles['Title'])
+        titulo = Paragraph(f"<b>Diário de Obras - {_texto_pdf(obra.nome)}</b>", styles['Title'])
         story.append(titulo)
         story.append(Spacer(1, 0.5*cm))
 
@@ -364,7 +450,7 @@ def gerar_relatorio_diario(obra_id):
         story.append(Spacer(1, 1*cm))
 
         for entrada in entradas:
-            story.append(Paragraph(f"<b>{entrada.data.strftime('%d/%m/%Y')}</b> - {entrada.titulo}", styles['Heading2']))
+            story.append(Paragraph(f"<b>{entrada.data.strftime('%d/%m/%Y')}</b> - {_texto_pdf(entrada.titulo)}", styles['Heading2']))
 
             if entrada.clima or entrada.temperatura:
                 clima_info = []
@@ -372,80 +458,110 @@ def gerar_relatorio_diario(obra_id):
                     clima_info.append(f"Clima: {entrada.clima}")
                 if entrada.temperatura:
                     clima_info.append(f"Temperatura: {entrada.temperatura}")
-                story.append(Paragraph(" | ".join(clima_info), styles['Normal']))
+                story.append(Paragraph(_texto_pdf(" | ".join(clima_info)), styles['Normal']))
                 story.append(Spacer(1, 0.2*cm))
 
             if entrada.descricao:
                 story.append(Paragraph("<b>Descrição:</b>", styles['Normal']))
-                story.append(Paragraph(entrada.descricao, styles['Normal']))
+                story.append(Paragraph(_texto_pdf(entrada.descricao), styles['Normal']))
                 story.append(Spacer(1, 0.3*cm))
 
             if entrada.atividades_realizadas:
                 story.append(Paragraph("<b>Atividades Realizadas:</b>", styles['Normal']))
-                story.append(Paragraph(entrada.atividades_realizadas, styles['Normal']))
+                story.append(Paragraph(_texto_pdf(entrada.atividades_realizadas), styles['Normal']))
                 story.append(Spacer(1, 0.3*cm))
 
             if entrada.equipe_presente:
                 story.append(Paragraph("<b>Equipe Presente:</b>", styles['Normal']))
-                story.append(Paragraph(entrada.equipe_presente, styles['Normal']))
+                story.append(Paragraph(_texto_pdf(entrada.equipe_presente), styles['Normal']))
                 story.append(Spacer(1, 0.3*cm))
 
             if entrada.materiais_utilizados:
                 story.append(Paragraph("<b>Materiais Utilizados:</b>", styles['Normal']))
-                story.append(Paragraph(entrada.materiais_utilizados, styles['Normal']))
+                story.append(Paragraph(_texto_pdf(entrada.materiais_utilizados), styles['Normal']))
                 story.append(Spacer(1, 0.3*cm))
 
             if entrada.observacoes:
                 story.append(Paragraph("<b>Observações:</b>", styles['Normal']))
-                story.append(Paragraph(entrada.observacoes, styles['Normal']))
+                story.append(Paragraph(_texto_pdf(entrada.observacoes), styles['Normal']))
                 story.append(Spacer(1, 0.3*cm))
 
-            if entrada.imagens:
-                story.append(Paragraph(f"<b>Imagens:</b> {len(entrada.imagens)} foto(s)", styles['Normal']))
+            anexos = sorted(entrada.imagens, key=lambda i: (i.ordem or 0, i.id))
+            if anexos:
+                story.append(Paragraph(f"<b>Imagens:</b> {len(anexos)} foto(s)", styles['Normal']))
                 story.append(Spacer(1, 0.3*cm))
 
-                for img_obj in entrada.imagens:
+                for img_obj in anexos:
+                    nome = img_obj.arquivo_nome or 'anexo'
+                    # A legenda e o comentario que a pessoa escreveu na foto;
+                    # o nome do arquivo so entra quando nao ha comentario.
+                    rotulo = (img_obj.legenda or '').strip() or nome
+
+                    if nome.lower().endswith('.pdf'):
+                        story.append(Paragraph(
+                            f"<i>Anexo em PDF: {_texto_pdf(rotulo)}</i>", styles['Normal']))
+                        story.append(Spacer(1, 0.3*cm))
+                        continue
+
+                    if fotos_no_pdf >= MAX_FOTOS_PDF:
+                        fotos_omitidas += 1
+                        continue
+
                     try:
-                        img_data = base64.b64decode(img_obj.arquivo_base64)
-                        img_buffer = io.BytesIO(img_data)
+                        # Uma foto por vez: o base64 e buscado agora, usado e
+                        # descartado, em vez de ficarem todos vivos na sessao.
+                        base64_texto = db.session.query(
+                            DiarioImagem.arquivo_base64
+                        ).filter(DiarioImagem.id == img_obj.id).scalar()
 
-                        img = Image(img_buffer)
+                        caminho = os.path.join(temp_fotos, f"{img_obj.id}.jpg")
+                        tamanho = _preparar_foto_para_pdf(base64_texto, caminho)
+                        if not tamanho:
+                            raise ValueError('arquivo vazio ou ilegivel')
+                        largura_px, altura_px = tamanho
+
+                        # lazy=2: o reportlab abre o arquivo so para desenhar a
+                        # pagina e fecha em seguida. E o que mantem a memoria
+                        # plana por mais fotos que o diario tenha.
+                        img = Image(caminho, lazy=2)
 
                         max_width = 15 * cm
                         max_height = 12 * cm
 
-                        aspect = img.imageHeight / img.imageWidth
-                        if img.imageWidth > max_width:
-                            img.drawWidth = max_width
-                            img.drawHeight = max_width * aspect
-                        else:
-                            img.drawWidth = img.imageWidth
-                            img.drawHeight = img.imageHeight
-
+                        aspect = altura_px / largura_px
+                        img.drawWidth = min(largura_px, max_width)
+                        img.drawHeight = img.drawWidth * aspect
                         if img.drawHeight > max_height:
                             img.drawHeight = max_height
                             img.drawWidth = max_height / aspect
 
                         story.append(img)
-
-                        if img_obj.arquivo_nome:
-                            story.append(Paragraph(f"<i>{img_obj.arquivo_nome}</i>", styles['Normal']))
-
+                        story.append(Paragraph(f"<i>{_texto_pdf(rotulo)}</i>", styles['Normal']))
                         story.append(Spacer(1, 0.3*cm))
+                        fotos_no_pdf += 1
 
                     except Exception as img_error:
                         logger.exception(f"--- [ERRO] Erro ao processar imagem {img_obj.id}: {str(img_error)} ---")
-                        story.append(Paragraph(f"<i>[Erro ao carregar imagem: {img_obj.arquivo_nome}]</i>", styles['Normal']))
+                        story.append(Paragraph(f"<i>[Erro ao carregar imagem: {_texto_pdf(nome)}]</i>", styles['Normal']))
                         story.append(Spacer(1, 0.3*cm))
 
             story.append(Spacer(1, 0.5*cm))
             story.append(Paragraph("_" * 100, styles['Normal']))
             story.append(Spacer(1, 0.5*cm))
 
+        if fotos_omitidas:
+            story.append(Paragraph(
+                f"<b>Atenção:</b> este relatório mostra as primeiras "
+                f"{MAX_FOTOS_PDF} fotos. Outras {fotos_omitidas} ficaram de "
+                f"fora. Gere o PDF por data para ver todas.", styles['Normal']))
+
         doc.build(story)
         buffer.seek(0)
 
-        logger.info(f"--- [LOG] Relatório do diário gerado para obra {obra_id} ---")
+        logger.info(
+            f"--- [LOG] Relatório do diário gerado para obra {obra_id}: "
+            f"{len(entradas)} entrada(s), {fotos_no_pdf} foto(s), "
+            f"{fotos_omitidas} omitida(s) ---")
 
         return send_file(
             buffer,
@@ -458,3 +574,8 @@ def gerar_relatorio_diario(obra_id):
         error_details = traceback.format_exc()
         logger.error(f"--- [ERRO] GET /obras/{obra_id}/diario/relatorio: {str(e)}\n{error_details} ---")
         return jsonify({"erro": "Erro interno no servidor"}), 500
+    finally:
+        # As fotos reduzidas nao servem para mais nada depois do build. Sem
+        # isto o disco da maquina enche sozinho a cada relatorio.
+        if temp_fotos:
+            shutil.rmtree(temp_fotos, ignore_errors=True)
