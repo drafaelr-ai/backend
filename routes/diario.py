@@ -18,12 +18,14 @@ from extensions import db
 from models.diario_obra import DiarioObra
 from models.diario_imagem import DiarioImagem
 from models.obra import Obra
+from models.user import User
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.lib.units import cm
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image
 from reportlab.lib.styles import getSampleStyleSheet
 from services import get_current_user, user_has_access_to_obra
+from services.notificacao_service import criar_notificacao
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +88,60 @@ def _preparar_foto_para_pdf(base64_texto, destino):
         convertida.thumbnail((LADO_MAX_FOTO_PDF, LADO_MAX_FOTO_PDF), PILImage.LANCZOS)
         convertida.save(destino, 'JPEG', quality=QUALIDADE_FOTO_PDF, optimize=True)
         return convertida.size
+
+
+def _ids_para_avisar_do_diario(obra, autor_id):
+    """Quem recebe o aviso de que o diário do dia foi aberto.
+
+    Espelha user_has_access_to_obra de propósito: master e administrador
+    enxergam todas as obras, os demais só as que lhes foram liberadas. Se a
+    regra de acesso mudar, o aviso tem que mudar junto — foi exatamente o
+    descasamento entre "quem pode aprovar" e "quem é avisado" que deixou
+    solicitação parada sem ninguém saber de nada (B-13).
+    """
+    ids = {u.id for u in User.query.filter(
+        User.role.in_(('master', 'administrador'))).all()}
+    ids.update(u.id for u in obra.usuarios_permitidos)
+    ids.discard(autor_id)
+    return sorted(ids)
+
+
+def _avisar_diario_do_dia(entrada, autor):
+    """Avisa a equipe no sino, no Telegram e no app (criar_notificacao espelha
+    nos três). Best-effort: a entrada já está gravada, e nenhuma falha de
+    aviso pode desfazer isso.
+    """
+    try:
+        obra = db.session.get(Obra, entrada.obra_id)
+        if not obra:
+            return 0
+
+        data_br = entrada.data.strftime('%d/%m/%Y') if entrada.data else ''
+        titulo = f"Novo diário de obras — {obra.nome}"
+        partes = [p for p in (data_br, (entrada.titulo or '').strip()) if p]
+        mensagem = ' · '.join(partes)
+        if autor and getattr(autor, 'username', None):
+            mensagem = f"{mensagem} (por {autor.username})" if mensagem else f"Lançado por {autor.username}"
+
+        destinatarios = _ids_para_avisar_do_diario(obra, autor.id if autor else None)
+        for uid in destinatarios:
+            criar_notificacao(
+                usuario_destino_id=uid,
+                tipo='diario_nova_entrada',
+                titulo=titulo,
+                mensagem=mensagem,
+                obra_id=obra.id,
+                item_id=entrada.id,
+                item_type='diario',
+                usuario_origem_id=autor.id if autor else None,
+            )
+        logger.info(
+            f"--- [NOTIF] Diário de {data_br} na obra {obra.id}: "
+            f"{len(destinatarios)} pessoa(s) avisada(s) ---")
+        return len(destinatarios)
+    except Exception as e:
+        logger.warning(f"--- [NOTIF] Falha ao avisar do diário novo: {e} ---")
+        return 0
 
 
 @diario_bp.route('/obras/<int:obra_id>/diario', methods=['GET', 'OPTIONS'])
@@ -166,6 +222,19 @@ def criar_entrada_diario(obra_id):
         db.session.commit()
 
         logger.info(f"--- [LOG] Entrada de diário criada: ID {entrada.id} na obra {obra_id} ---")
+
+        # Um aviso por diário, não por atividade. O diário é do dia e as
+        # atividades entram dentro dele: quem lança cinco atividades no dia 9
+        # não pode disparar cinco notificações no celular de todo mundo. Avisa
+        # quem abriu o dia; as atividades seguintes entram caladas.
+        ja_havia = db.session.query(DiarioObra.id).filter(
+            DiarioObra.obra_id == obra_id,
+            DiarioObra.data == entrada.data,
+            DiarioObra.id != entrada.id,
+        ).first() is not None
+        if not ja_havia:
+            _avisar_diario_do_dia(entrada, current_user)
+
         return jsonify({
             'mensagem': 'Entrada criada com sucesso',
             'entrada': entrada.to_dict()

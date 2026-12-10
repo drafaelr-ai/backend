@@ -287,3 +287,93 @@ def remover_dispositivo(usuario_id, token):
         synchronize_session=False)
     db.session.commit()
     return n
+
+
+def enviar_teste(usuario_id):
+    """Envio SÍNCRONO de um aviso de teste para os aparelhos deste usuário.
+
+    Existe para responder "já está funcionando?" sem terminal e sem abrir o
+    banco. Ao contrário de notificar_usuario, espera a resposta do FCM e diz
+    em qual ponta está o problema — servidor sem credencial, aparelho que
+    nunca se registrou, ou token que o Google já não reconhece.
+
+    Nunca levanta: devolve sempre um dicionário descrevendo o que houve.
+    """
+    from extensions import db
+    from models.dispositivo_push import DispositivoPush
+
+    if not configurado():
+        return {
+            'ok': False,
+            'motivo': 'sem_credencial',
+            'detalhe': 'O servidor não tem a chave do Firebase. '
+                       'Falta definir FCM_CREDENTIALS_JSON no obraly-api.',
+            'aparelhos': 0,
+        }
+
+    try:
+        aparelhos = DispositivoPush.query.filter_by(usuario_id=usuario_id).all()
+    except Exception as e:
+        logger.warning("push: teste não conseguiu ler os aparelhos — %s", e)
+        return {'ok': False, 'motivo': 'erro', 'detalhe': str(e), 'aparelhos': 0}
+
+    if not aparelhos:
+        return {
+            'ok': False,
+            'motivo': 'sem_aparelho',
+            'detalhe': 'Nenhum aparelho registrado nesta conta. Saia e entre '
+                       'de novo no aplicativo — é o login que registra o '
+                       'aparelho — e aceite a permissão de notificações.',
+            'aparelhos': 0,
+        }
+
+    token_acesso = _access_token()
+    if not token_acesso:
+        return {
+            'ok': False,
+            'motivo': 'google_recusou',
+            'detalhe': 'O Google não aceitou a chave do servidor. Gere uma '
+                       'chave nova nas Contas de serviço do Firebase.',
+            'aparelhos': len(aparelhos),
+        }
+
+    project_id = (_credenciais() or {}).get('project_id')
+    dados = {'tipo': 'push_teste', 'modulo': 'obras', 'caminho': '/'}
+    enviados, mortos = 0, []
+    for ap in aparelhos:
+        try:
+            ok, motivo = _enviar_um(
+                token_acesso, project_id, ap.token,
+                'Obraly: teste de notificação',
+                'Se você está lendo isto na bandeja do celular, está funcionando.',
+                dados)
+            if ok:
+                enviados += 1
+            elif motivo:
+                mortos.append(ap.id)
+        except Exception as e:
+            logger.warning("push: teste falhou no aparelho %s — %s", ap.id, e)
+
+    # Mesma regra do despacho normal: só token que o Google declarou morto sai
+    # do banco. Falha passageira não desvincula o aparelho de ninguém.
+    if mortos:
+        try:
+            DispositivoPush.query.filter(DispositivoPush.id.in_(mortos)).delete(
+                synchronize_session=False)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+
+    if enviados:
+        return {'ok': True, 'motivo': None, 'aparelhos': len(aparelhos),
+                'enviados': enviados,
+                'detalhe': f'Enviado para {enviados} aparelho(s). '
+                           'Deve chegar na bandeja em alguns segundos.'}
+    return {
+        'ok': False,
+        'motivo': 'aparelho_sem_registro',
+        'detalhe': 'O Google não reconheceu mais o registro deste aparelho. '
+                   'Saia e entre de novo no aplicativo para registrar outra vez.',
+        'aparelhos': len(aparelhos),
+        'enviados': 0,
+    }
