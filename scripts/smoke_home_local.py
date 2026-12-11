@@ -231,6 +231,29 @@ with app.app_context():
         r = c.get('/home/pendencias/export-pdf')
         check('sem token -> 401', r.status_code == 401)
 
+        print('\n=== /home/obras — despesas por mês ===')
+        db.session.add_all([
+            Lancamento(obra_id=obra1.id, tipo='Alimentação', descricao='Restaurante — Refeição',
+                       valor_total=90, valor_pago=90, data=hoje, status='Pago'),
+            Lancamento(obra_id=obra2.id, tipo='Despesa', descricao='ABASTECIMENTO — Diesel',
+                       valor_total=135, valor_pago=135, data=hoje, status='Pago'),
+            Lancamento(obra_id=obra3_concluida.id, tipo='Despesa', descricao='Restaurante',
+                       valor_total=999, valor_pago=999, data=hoje, status='Pago'),
+            Lancamento(obra_id=obra1.id, tipo='Despesa', descricao='Restaurante (Parcela 1/2)',
+                       valor_total=50, valor_pago=50, data=hoje, status='Pago'),
+            PagamentoFuturo(obra_id=obra1.id, tipo='Despesa', descricao='Marmitas',
+                            valor=30, data_vencimento=hoje, status='Previsto'),
+            PagamentoFuturo(obra_id=obra1.id, tipo='Despesa', descricao='Marmitas',
+                            valor=40, data_vencimento=hoje, status='Cancelado'),
+        ])
+        db.session.commit()
+        k = c.get('/home/obras', headers=h_master).get_json()['kpis']
+        check('alimentação inclui o previsto, sem duplicar rótulos ou espelho', k['alimentacao_mes'] == 120)
+        check('combustível soma apenas o lançamento do mês', k['combustivel_mes'] == 135)
+        check('despesa planejada não vira saída', k['saidas_mes'] == 11125)
+        k = c.get('/home/obras?competencia=1999-01', headers=h_master).get_json()['kpis']
+        check('outra competência exclui os gastos', k['alimentacao_mes'] == k['combustivel_mes'] == 0)
+
 print(f'\n{"=" * 40}')
 print(f'PASS: {len(PASS)}  FAIL: {len(FAIL)}')
 if FAIL:

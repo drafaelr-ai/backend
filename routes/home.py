@@ -8,6 +8,8 @@ usuário e o scoping por obra. Erros de validação sempre 400, nunca 422.
 """
 import io
 import logging
+import re
+import unicodedata
 from datetime import date, datetime, timedelta
 
 from flask import Blueprint, jsonify, make_response, request
@@ -362,6 +364,21 @@ def _classe_gasto(tipo):
     return 'outros'
 
 
+_ROTULOS_GASTOS_MES = {
+    'alimentacao_mes': re.compile(
+        r'\b(?:alimentacao|restaurantes?|refeicao|refeicoes|almocos?|jantar(?:es)?|marmitas?|lanches?|lanchonetes?)\b'
+    ),
+    'combustivel_mes': re.compile(r'\b(?:combustive(?:l|is)|abastecimentos?|gasolina|diesel|etanol)\b'),
+}
+
+
+def _rotulo_gasto_mes(tipo, descricao):
+    # O lançamento de Obras guarda os rótulos no tipo ou na descrição.
+    texto = unicodedata.normalize('NFKD', f'{tipo or ""} {descricao or ""}'.casefold())
+    texto = ''.join(c for c in texto if not unicodedata.combining(c))
+    return next((chave for chave, padrao in _ROTULOS_GASTOS_MES.items() if padrao.search(texto)), None)
+
+
 @home_bp.route('/obras', methods=['GET'])
 @jwt_required()
 def home_obras():
@@ -395,14 +412,22 @@ def home_obras():
         por_obra = {oid: {**_ZERO_CATS, 'vencidos_qtd': 0, 'vencidos_valor': 0.0} for oid in ids}
         totais = dict(_ZERO_CATS)
         saidas_mes = 0.0
+        gastos_mes = dict.fromkeys(_ROTULOS_GASTOS_MES, 0.0)
         _CAMPO_POR_CLASSE = {'mo': 'mo_total', 'material': 'material_total',
                              'equipamento': 'equipamento_total', 'servico': 'servico_total',
                              'despesa': 'despesa_total', 'boleto': 'boleto_total'}
 
-        def _acumula(obra_id, classe, valor, data_ref):
+        def _acumula_gasto_mes(tipo, descricao, valor):
+            rotulo = _rotulo_gasto_mes(tipo, descricao)
+            if rotulo:
+                gastos_mes[rotulo] += valor
+
+        def _acumula(obra_id, classe, valor, data_ref, *, tipo=None, descricao=None):
             nonlocal saidas_mes
             if data_ref and inicio <= data_ref <= fim:
                 saidas_mes += valor
+                if tipo or descricao:
+                    _acumula_gasto_mes(tipo, descricao, valor)
             campo = _CAMPO_POR_CLASSE.get(classe)
             if campo:
                 totais[campo] += valor
@@ -420,7 +445,27 @@ def home_obras():
             for l in lancs:
                 _acumula(l.obra_id, _classe_gasto(l.tipo),
                          l.valor_pago or l.valor_total or 0,
-                         l.data or l.data_vencimento)
+                         l.data or l.data_vencimento, tipo=l.tipo, descricao=l.descricao)
+
+            # O lançamento ainda aberto conta como gasto lançado no mês,
+            # mas não altera o indicador de saídas (valores já pagos).
+            lancs_abertos = Lancamento.query.filter(
+                Lancamento.obra_id.in_(ids), Lancamento.status == 'A Pagar',
+                Lancamento.data.between(inicio, fim),
+                ~Lancamento.descricao.like('%(Parcela %'),
+            ).all()
+            for l in lancs_abertos:
+                _acumula_gasto_mes(l.tipo, l.descricao, l.valor_total or 0)
+
+            # O formulário guarda lançamentos a pagar como pagamentos futuros.
+            # Depois da baixa, o lançamento pago acima é a fonte canônica.
+            futuros_abertos = PagamentoFuturo.query.filter(
+                PagamentoFuturo.obra_id.in_(ids),
+                PagamentoFuturo.status.in_(('Previsto', 'Pendente')),
+                PagamentoFuturo.data_vencimento.between(inicio, fim),
+            ).all()
+            for futuro in futuros_abertos:
+                _acumula_gasto_mes(futuro.tipo, futuro.descricao, futuro.valor or 0)
 
             # Pagamentos de serviço
             pagtos = (db.session.query(PagamentoServico, Servico.obra_id)
@@ -447,7 +492,7 @@ def home_obras():
                           else 'equipamento' if segmento == 'Equipamento'
                           else 'material')
                 _acumula(pp.obra_id, classe, p.valor_parcela or 0,
-                         p.data_pagamento or p.data_vencimento)
+                         p.data_pagamento or p.data_vencimento, descricao=pp.descricao)
 
             # Boletos pagos — o modelo não tem um campo "tipo" (Mão de
             # Obra/Material/...) pra classificar, então viram sua própria
@@ -512,6 +557,7 @@ def home_obras():
                 'despesa_total': round(totais['despesa_total'], 2),
                 'boleto_total': round(totais['boleto_total'], 2),
                 'saidas_mes': round(saidas_mes, 2),
+                **{chave: round(valor, 2) for chave, valor in gastos_mes.items()},
                 'previsao_pagar': {'total': previsao_total, 'qtd': len(pendencias),
                                    'ate': fim.isoformat(), 'itens': pendencias},
             },
